@@ -239,6 +239,8 @@ def _core_series(version):
     return (int(match.group(1)), int(match.group(2))) if match else (99, 0)
 
 
+META_ACTIONS = frozenset(getattr(C, '_ACTION_META', ('meta', 'ansible.builtin.meta', 'ansible.legacy.meta')))
+
 # ansible-core 2.13 counts a host that a task with ignore_unreachable could not reach as
 # unreachable in the recap; 2.14 and later count it as ok and ignored.
 IGNORED_UNREACHABLE_COUNTS = _core_series(ANSIBLE_CORE_VERSION) < (2, 14)
@@ -448,7 +450,8 @@ def _count_tasks(play):
     """Number of task starts the play will show, or None when that cannot be known up front.
 
     Dynamic includes add tasks nobody can count before they run, and tag filters drop tasks, so
-    both leave the play without a bar.
+    both leave the play without a bar. Meta tasks never get a task start, and tasks tagged never
+    do not run without --tags, so neither counts.
     """
     if _tag_filtering():
         return None
@@ -467,11 +470,15 @@ def _count_tasks(play):
                     count += inner + always
                 elif isinstance(item, TaskInclude):
                     return None
-                elif not getattr(item, 'implicit', False):
+                elif getattr(item, 'implicit', False) or getattr(item, 'action', None) in META_ACTIONS:
+                    continue
+                else:
                     count += 1
             return count
 
-        total = walk(play.compile())
+        # The play iterator runs each block through filter_tagged_tasks, which drops the never tag.
+        blocks = [b.filter_tagged_tasks({}) if isinstance(b, Block) else b for b in play.compile()]
+        total = walk(blocks)
     except Exception:  # pylint: disable=broad-except
         return None
     if total is None:

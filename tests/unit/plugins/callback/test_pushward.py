@@ -910,6 +910,9 @@ def test_task_count_from_a_real_play(monkeypatch):
     assert pw._count_tasks(load([debug, block])) == 4
     assert pw._count_tasks(load([debug], gather=True)) == 2
     assert pw._count_tasks(load([debug, {'include_tasks': 'other.yml'}])) is None
+    # Meta tasks get no task start, and tasks tagged never do not run without --tags.
+    never = {'name': 'never', 'debug': {'msg': 'hi'}, 'tags': ['never']}
+    assert pw._count_tasks(load([debug, {'meta': 'noop'}, never, {'block': [debug, debug], 'tags': ['never']}])) == 1
     assert pw._inventory_hosts(load([debug])) == ['localhost']
     monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False, tags=['web']))
     assert pw._count_tasks(load([debug])) is None
