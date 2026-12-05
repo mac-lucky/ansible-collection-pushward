@@ -260,7 +260,7 @@ def test_start_creates_the_activity_then_sets_it_ongoing(monkeypatch):
     assert content['step_weights'] == [1, 1]
     assert content['current_step'] == 1
     assert content['progress'] == 0.0
-    assert content['icon'] == 'mdi:ansible'
+    assert content['icon'] == 'mdi:server-network'
     assert display.warnings == []
 
 
@@ -1190,6 +1190,15 @@ def test_invalid_option_value_does_not_raise(monkeypatch, env, value):
     assert len(display.warnings) == 1
     assert 'settings are invalid' in display.warnings[0]
     assert KEY not in display.text()
+
+
+# the card's icon
+
+
+def test_card_icon_is_one_both_apps_draw():
+    # MDI marks ansible as deprecated, and the apps leave deprecated icons out of their tables, so
+    # mdi:ansible drew a placeholder. These were checked in the iOS and the Android MDI table.
+    assert pw.ICON in {'mdi:server-network', 'mdi:cog-play', 'mdi:playlist-play', 'mdi:console-line'}
 
 
 # the update budget and spacing
