@@ -20,11 +20,15 @@ jobs:
         with:
           persist-credentials: false
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-      - name: Tag matches galaxy.yml
+      - name: Tag matches galaxy.yml and the plugin
         run: |
           version=$(sed -n 's/^version: *//p' galaxy.yml)
           if [ "v$version" != "$GITHUB_REF_NAME" ]; then
             echo "tag $GITHUB_REF_NAME does not match version $version in galaxy.yml" >&2
+            exit 1
+          fi
+          if ! grep -q "^COLLECTION_VERSION = '$version'" plugins/callback/pushward.py; then
+            echo "COLLECTION_VERSION in plugins/callback/pushward.py is not $version" >&2
             exit 1
           fi
       - run: bash scripts/test.sh all

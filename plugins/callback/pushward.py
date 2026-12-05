@@ -68,6 +68,8 @@ options:
       - When to send a notification at the end of the run.
       - V(failed) when a host failed or was unreachable, V(changed) when a host changed (in check mode,
         when a host would change), V(always) after every run, V(never) for no notification at all.
+      - A run that stops before its recap (Ctrl-C, an Ansible error) counts as failed, so V(failed)
+        and V(always) send a notification such as C(site did not finish) for it.
     type: list
     elements: str
     default:
@@ -102,7 +104,10 @@ options:
       - section: callback_pushward
         key: slug
   hide_hosts:
-    description: Keep host names on this machine. The card and the notification then show counts only.
+    description:
+      - Keep host names on this machine. The card and the notification then show counts only.
+      - A known host name inside the activity name, the slug, or a play or task name is replaced too,
+        by C([host]) in text and C(host) in the slug. That includes a playbook named after a host.
     type: bool
     default: false
     env:
@@ -133,6 +138,8 @@ options:
 notes:
   - Every Live Activity update counts against the PushWard account's monthly quota. A run costs about
     one update per O(update_interval) while the card changes, plus the start and the end.
+  - A task that runs for over an hour without the card changing resends the card once an hour, so the
+    server does not end the activity as abandoned.
   - After an HTTP 429 the run sends no more updates, but it still tries to end the card once.
 seealso:
   - name: PushWard
@@ -163,7 +170,7 @@ try:
 except ImportError:  # pragma: no cover
     ANSIBLE_CORE_VERSION = 'unknown'
 
-COLLECTION_VERSION = '1.0.0'
+COLLECTION_VERSION = '1.0.0'  # keep in step with galaxy.yml (a unit test and the release workflow check)
 USER_AGENT = f'maclucky.pushward/{COLLECTION_VERSION} ansible-core/{ANSIBLE_CORE_VERSION}'
 DEFAULT_API_URL = 'https://api.pushward.app'
 
@@ -177,14 +184,13 @@ TITLE_MAX = 256
 HOST_LIST_MAX = 1000    # characters of host names in a notification body
 ENDED_TTL = 3600        # the server deletes the ended activity an hour later
 STALE_TTL = 14400       # and ends one nobody updated for 4 hours (a killed run)
+KEEPALIVE = 3600        # a task running that long without a new card resends it, so STALE_TTL never hits a live run
 CREATE_TRIES = 3
 RECHECK = 1.0           # how soon an unchanged card is looked at again once an update is due
 ICON = 'mdi:ansible'
 HIDDEN_TASK = 'Hidden task'
 HOST_PLACEHOLDER = '[host]'
 COUNTERS = ('ok', 'changed', 'failures', 'dark', 'skipped', 'rescued', 'ignored')
-ACTIVITY_MODES = ('always', 'apply', 'never')
-NOTIFY_EVENTS = ('failed', 'changed', 'always', 'never')
 SLUG_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$')
 
 
@@ -328,7 +334,11 @@ def _count_tasks(play):
 
 
 class _Scrubber:
-    """Replaces known host names inside free text such as a templated task name."""
+    """Replaces known host names inside free text such as a templated task name.
+
+    A name matches wherever no letter or digit touches it, so web01 goes in web01.example.com,
+    web01-upgrade and Web01 alike, but not in web012. Replacing too much beats sending a host name.
+    """
 
     def __init__(self):
         self._names = set()
@@ -345,8 +355,19 @@ class _Scrubber:
             return text
         if self._regex is None:
             alternatives = '|'.join(re.escape(n) for n in sorted(self._names, key=len, reverse=True))
-            self._regex = re.compile(r'(?<![\w-])(?<!\w\.)(?:%s)(?![\w-])(?!\.\w)' % alternatives)
+            self._regex = re.compile(r'(?<![^\W_])(?:%s)(?![^\W_])' % alternatives, re.IGNORECASE)
         return self._regex.sub(HOST_PLACEHOLDER, text)
+
+    def name(self, text):
+        """A display name with the host names taken out; 'ansible' when nothing else is left."""
+        cleaned = self(text)
+        if not re.search(r'[^\W_]', cleaned.replace(HOST_PLACEHOLDER, '')):
+            return 'ansible'
+        return cleaned
+
+    def slug(self, text):
+        """A slug with the host names taken out, still a valid slug."""
+        return self(text).replace(HOST_PLACEHOLDER, 'host')[:128]
 
 
 class _Summary:
@@ -401,13 +422,13 @@ class _Summary:
 class _Run:
     """What the card shows, fed by the callback events and read by the sender thread."""
 
-    def __init__(self, play_keys, labels, check_mode, hide_hosts):
+    def __init__(self, play_keys, labels, check_mode, hide_hosts, scrubber=None):
         self._lock = threading.Lock()
         self._keys = list(play_keys)
         self._labels = list(labels)
         self._check = check_mode
         self._hide = hide_hosts
-        self._scrub = _Scrubber() if hide_hosts else None
+        self._scrub = (scrubber or _Scrubber()) if hide_hosts else None
         self._play = 0
         self._play_key = None
         self._task_total = None
@@ -428,13 +449,6 @@ class _Run:
     def index_for(self, key):
         with self._lock:
             return self._index_for(key)
-
-    def add_hosts(self, names):
-        if self._scrub is None:
-            return
-        with self._lock:
-            self._scrub.add(names)
-            self.version += 1
 
     def play_started(self, key, label, task_total, host_names=()):
         with self._lock:
@@ -499,6 +513,19 @@ class _Run:
             card['accent_color'] = 'orange'
             card['state'] = 'Interrupted'
             return card
+
+    def progress(self):
+        """Where a run that never reached its recap stopped, for its notification."""
+        with self._lock:
+            total = max(len(self._labels), self._play)
+            label = self._labels[self._play - 1] if 0 < self._play <= len(self._labels) else ''
+            return {
+                'play': self._play,
+                'plays': total,
+                'label': _one_line(self._clean(label), LABEL_MAX),
+                'failed': sorted(self._failed),
+                'unreachable': sorted(self._unreachable),
+            }
 
     def _clean(self, text):
         if self._scrub is not None:
@@ -603,8 +630,43 @@ def build_notification(name, thread, check_mode, notify_on, summary, hide_hosts)
             label = 'Would change: ' if check_mode else 'Changed: '
             lines.append(label + _join_hosts(summary.changed, HOST_LIST_MAX))
     lines.append(f"{summary.recap()} on {_plural(len(summary.hosts), 'host')}")
+    return _notification(title, lines, thread, check_mode)
+
+
+def build_stopped_notification(name, thread, check_mode, notify_on, progress, hide_hosts):
+    """The notification for a run that ended without a recap: Ctrl-C, an Ansible error, a crash.
+
+    Such a run counts as failed, so notify_on failed or always asks for it.
+    """
+    notify_on = set(notify_on)
+    if 'never' in notify_on or not notify_on & {'failed', 'always'}:
+        return None
+    lines = []
+    if progress['play']:
+        where = f"Stopped in play {progress['play']} of {progress['plays']}"
+        lines.append(f"{where}: {progress['label']}" if progress['label'] else where)
+    else:
+        lines.append('Stopped before the first play')
+    failed, unreachable = progress['failed'], progress['unreachable']
+    if hide_hosts:
+        parts = []
+        if failed:
+            parts.append(f"{_plural(len(failed), 'host')} failed")
+        if unreachable:
+            parts.append(f"{_plural(len(unreachable), 'host')} unreachable")
+        if parts:
+            lines.append(', '.join(parts) + ' before that')
+    else:
+        if failed:
+            lines.append('Failed before that: ' + _join_hosts(failed, HOST_LIST_MAX))
+        if unreachable:
+            lines.append('Unreachable before that: ' + _join_hosts(unreachable, HOST_LIST_MAX))
+    return _notification(f'{name} did not finish', lines, thread, check_mode)
+
+
+def _notification(title, lines, thread, check_mode):
     if check_mode:
-        lines.append('Check mode')
+        lines = lines + ['Check mode']
     return {
         'title': title[:TITLE_MAX],
         'body': '\n'.join(lines)[:4096],
@@ -686,8 +748,10 @@ class _Sender:
 
     The card is read through card(), which returns (version, content). At most one update goes
     out per interval, and only when the version moved and the content differs from the last one
-    sent, so intermediate states are dropped instead of queued. finish() hands over the end card
-    and the notification, which are always kept.
+    sent, so intermediate states are dropped instead of queued; an unchanged card is resent once
+    per KEEPALIVE so a long task does not look like a dead run to the server. finish() hands over
+    the end card and the notification, which are always kept. The notification goes first: when
+    the API is slow, the bounded wait at the end cuts the card's end rather than the alert.
     """
 
     def __init__(self, api, card, interval, create_body=None, clock=time.monotonic):
@@ -704,6 +768,7 @@ class _Sender:
         self._updates = 0
         self._updates_stopped = False
         self._next_update = 0.0
+        self._last_update = 0.0
         self._sent_version = None
         self._sent_card = None
         self._finishing = False
@@ -716,7 +781,6 @@ class _Sender:
         self._wake = False
         self._messages = []
         self._thread = None
-        self.done = False
 
     # main thread side
 
@@ -777,16 +841,12 @@ class _Sender:
                         self._wake = False
         except Exception as exc:  # pylint: disable=broad-except
             self.warn(f'PushWard: stopped after an internal error ({exc.__class__.__name__})')
-        finally:
-            self.done = True
 
     def step(self):
         """Send at most one request. Returns seconds until the next look, or None when done."""
         with self._cond:
             action = self._next(self._clock())
         if not isinstance(action, tuple):
-            if action is None:
-                self.done = True
             return action
         kind, method, path, body, sent = action
         try:
@@ -800,6 +860,9 @@ class _Sender:
     def _next(self, now):
         if self._disabled:
             return None
+        if self._finishing and self._notification is not None and not self._notify_sent:
+            self._notify_sent = True
+            return ('notify', 'POST', '/notifications', self._notification, None)
         if self._activity == 'pending':
             if self._create_tries == 0 or (not self._finishing and self._create_tries < CREATE_TRIES and now >= self._next_create):
                 self._create_tries += 1
@@ -810,9 +873,12 @@ class _Sender:
                 return max(0.0, self._next_create - now)
         if self._activity == 'live':
             if not self._updates_stopped:
+                # The first update is sent even when finishing: a new activity starts out ended
+                # on the server, and only an ongoing update puts the card on the phone.
                 if self._updates == 0 or (not self._finishing and now >= self._next_update):
                     version, card = self._card()
-                    if self._updates == 0 or (version != self._sent_version and card != self._sent_card):
+                    changed = version != self._sent_version and card != self._sent_card
+                    if self._updates == 0 or changed or now - self._last_update >= KEEPALIVE:
                         return ('update', 'PATCH', self._path, {'state': 'ongoing', 'content': card}, (version, card))
                     self._sent_version = version
                     self._next_update = now + min(RECHECK, self._interval)
@@ -823,9 +889,6 @@ class _Sender:
                 return ('end', 'PATCH', self._path, {'state': 'ended', 'content': self._end_card}, None)
         if not self._finishing:
             return 3600.0
-        if self._notification is not None and not self._notify_sent:
-            self._notify_sent = True
-            return ('notify', 'POST', '/notifications', self._notification, None)
         return None
 
     def _describe(self, status, detail):
@@ -861,6 +924,7 @@ class _Sender:
         elif kind == 'update':
             self._updates += 1
             self._next_update = now + self._interval
+            self._last_update = now
             if ok:
                 self._sent_version, self._sent_card = sent
             elif status == 429:
@@ -990,18 +1054,10 @@ class CallbackModule(CallbackBase):
         if not url.lower().startswith(('https://', 'http://')):
             self._say_once('badurl', 'PushWard: api_url must start with https://, nothing is sent')
             return None
-        activity = str(self._option('activity', 'always') or 'always').strip().lower()
-        if activity not in ACTIVITY_MODES:
-            self._say_once('activity', f'PushWard: unknown activity setting {activity!r}, using always')
-            activity = 'always'
-        raw = self._option('notify_on', ['failed'])
-        if isinstance(raw, str):
-            raw = raw.split(',')
-        notify_on = {str(v).strip().lower() for v in raw if str(v).strip()}
-        unknown = sorted(notify_on - set(NOTIFY_EVENTS))
-        if unknown:
-            self._say_once('notify_on', f"PushWard: ignoring unknown notify_on value(s) {', '.join(unknown)}")
-            notify_on -= set(unknown)
+        # Ansible's config manager already refused any activity or notify_on value outside the
+        # documented choices (set_options failed above), so both are known values here.
+        activity = self._option('activity', 'always')
+        notify_on = set(self._option('notify_on', ['failed']))
         try:
             interval = max(MIN_INTERVAL, int(self._option('update_interval', 10)))
         except (TypeError, ValueError):
@@ -1028,16 +1084,25 @@ class CallbackModule(CallbackBase):
         if sender is None:
             return
         sender.finish(end_card, notification)
-        bound = self._settings['timeout'] + 2 if self._settings else 7
+        # Room for a request already on its way and then the notification, which goes next.
+        timeout = self._settings['timeout'] if self._settings else 5
+        bound = 2 * timeout + 2
         if not sender.wait(bound):
             sender.warn(f'PushWard: gave up waiting for the API after {bound:g}s')
         self._show(sender.take_messages())
 
+    def _close_stopped_run(self):
+        """End a run that never got its recap: the card as Interrupted, the notification as failed."""
+        run = self._run
+        notification = build_stopped_notification(self._name, self._thread_id, self._check_mode, self._notify_on,
+                                                  run.progress(), self._settings['hide_hosts'])
+        self._close_run(run.interrupted_card(), notification)
+
     def _on_exit(self):
-        """Ctrl-C and errors skip v2_playbook_on_stats: still end the card instead of leaving it running."""
+        """Ctrl-C and errors skip v2_playbook_on_stats: still end the card and say so."""
         try:
             if self._sender is not None and self._run is not None and not self._broken:
-                self._close_run(self._run.interrupted_card(), None)
+                self._close_stopped_run()
         except Exception:  # pylint: disable=broad-except
             pass
 
@@ -1045,8 +1110,8 @@ class CallbackModule(CallbackBase):
 
     @_guarded
     def v2_playbook_on_start(self, playbook):
-        if self._sender is not None:
-            self._close_run(self._run.interrupted_card() if self._run else None, None)
+        if self._sender is not None and self._run is not None:
+            self._close_stopped_run()
         settings = self._read_settings()
         if settings is None:
             return
@@ -1057,11 +1122,6 @@ class CallbackModule(CallbackBase):
         if not activity and not notify_on:
             return
 
-        file_name = str(getattr(playbook, '_file_name', '') or '')
-        stem = os.path.splitext(os.path.basename(file_name))[0]
-        if not stem or stem.startswith('__adhoc'):
-            stem = 'ansible'
-        name = _one_line(settings['name'] or stem, NAME_MAX) or 'ansible'
         try:
             plays = list(playbook.get_plays())
         except Exception:  # pylint: disable=broad-except
@@ -1069,20 +1129,39 @@ class CallbackModule(CallbackBase):
         keys = [getattr(p, '_uuid', None) for p in plays]
         labels = [_play_label(p, i + 1, settings['hide_hosts']) for i, p in enumerate(plays)]
 
+        # With hide_hosts every name and slug sent below goes through the scrubber first, since a
+        # playbook is often named after the host it manages.
+        scrub = None
+        if settings['hide_hosts']:
+            scrub = _Scrubber()
+            if plays:
+                scrub.add(_inventory_hosts(plays[0]))
+
+        file_name = str(getattr(playbook, '_file_name', '') or '')
+        stem = os.path.splitext(os.path.basename(file_name))[0]
+        if not stem or stem.startswith('__adhoc'):
+            stem = 'ansible'
+        name = settings['name'] or stem
+        if scrub is not None:
+            stem, name = scrub.name(stem), scrub.name(name)
+        name = _one_line(name, NAME_MAX) or 'ansible'
+
         slug = settings['slug']
         if slug and not SLUG_RE.match(str(slug)):
             self._say_once('slug', 'PushWard: slug may hold letters, digits, - and _ (up to 128), using a generated one')
             slug = None
+        if slug and scrub is not None:
+            slug = scrub.slug(str(slug))
         if not slug:
-            slug = f'ansible-{_slug_part(stem)}-{secrets.token_hex(3)}'
+            stem_part = _slug_part(stem)
+            slug = f"ansible-{'' if stem_part == 'ansible' else stem_part + '-'}{secrets.token_hex(3)}"
 
-        self._run = _Run(keys, labels, check_mode, settings['hide_hosts'])
-        if settings['hide_hosts'] and plays:
-            self._run.add_hosts(_inventory_hosts(plays[0]))
+        self._run = _Run(keys, labels, check_mode, settings['hide_hosts'], scrub)
         self._notify_on = notify_on
         self._check_mode = check_mode
         self._name = name
-        self._thread_id = f'ansible-{_slug_part(name)}'
+        part = _slug_part(name)
+        self._thread_id = 'ansible' if part == 'ansible' else f'ansible-{part}'
         create = None
         if activity:
             create = {'slug': str(slug), 'name': name, 'ended_ttl': ENDED_TTL, 'stale_ttl': STALE_TTL}

@@ -58,11 +58,13 @@ Each option can be set with an environment variable, or in `ansible.cfg` under `
 
 `notify_on=failed` sends "site failed on 2 hosts" with the failed and unreachable hosts in the body. `changed` sends "site changed 3 hosts", or "site: 3 hosts would change" in check mode. `always` sends one after every run, "site finished" when nothing else applies.
 
+A run that stops before its recap, on Ctrl-C or an Ansible error such as an undefined variable in a play, counts as failed: `failed` and `always` send "site did not finish" with the play it stopped in and the hosts that had failed by then.
+
 ## What leaves the machine
 
 Play names, task names, host names and counts, and nothing else. Task results, variables, module arguments and diffs stay on the controller. A task with `no_log` shows up as "Hidden task", name included.
 
-With `hide_hosts` on, host names stay local too: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`.
+With `hide_hosts` on, host names stay local too: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`. The same goes for the activity name and the slug, so `db01.yml` run against a host called `db01` shows up as "ansible", and a `slug` of `db01-nightly` is sent as `host-nightly`.
 
 The key goes to `api_url` in the `Authorization` header and nowhere else. It is never printed, not even with `-vvvv`. Requests honour `HTTPS_PROXY` and `NO_PROXY`. Redirects are refused, so the key cannot follow one to another host.
 
@@ -76,11 +78,11 @@ activity = apply
 notify_on = changed,failed
 ```
 
-The `--check` run then sends no Live Activity, and a notification such as "site: 3 hosts would change" listing those hosts, or "site failed on 1 host" when a host could not be checked. The same settings on the apply run show the card and tell you what changed.
+The `--check` run then sends no Live Activity, and a notification such as "site: 3 hosts would change" listing those hosts, "site failed on 1 host" when a host could not be checked, or "site did not finish" when the run broke off. The same settings on the apply run show the card and tell you what changed.
 
 ## Quota
 
-Live Activity updates count against your PushWard account's monthly quota, and a daily run can use up a small plan. An update goes out at most once per `update_interval`, and only when the card would show something new. So a ten minute playbook with the defaults costs at most about 60 updates, plus the start and the end. A higher `update_interval`, or `activity = apply` for check runs, keeps that down. Notifications have their own quota.
+Live Activity updates count against your PushWard account's monthly quota, and a daily run can use up a small plan. An update goes out at most once per `update_interval`, and only when the card would show something new. So a ten minute playbook with the defaults costs at most about 60 updates, plus the start and the end. A task that runs for more than an hour without the card changing costs one update an hour, which keeps PushWard from ending the activity as abandoned after four quiet hours. A higher `update_interval`, or `activity = apply` for check runs, keeps that down. Notifications have their own quota.
 
 When the API answers 429 (quota used up, or too many requests), the run sends no more updates and prints one warning. It still tries to end the card once.
 
@@ -88,7 +90,7 @@ Every run gets its own activity, which PushWard deletes an hour after it ends. I
 
 ## When the API is down
 
-A failed request, a refused key or a timeout costs you one warning line. The playbook carries on, and its result and exit code are its own. Requests are sent from a background thread, so the playbook never waits on the network while it runs. At the end the plugin waits at most `timeout` + 2 seconds for the last update and the notification. Ctrl-C ends the card as "Interrupted".
+A failed request, a refused key or a timeout costs you one warning line. The playbook carries on, and its result and exit code are its own. Requests are sent from a background thread, so the playbook never waits on the network while it runs. At the end the plugin waits at most twice `timeout` plus 2 seconds: enough for a request already on its way and then the notification, which goes out before the card's end. Ctrl-C ends the card as "Interrupted".
 
 ## Limits
 
@@ -104,7 +106,7 @@ scripts/test.sh units
 scripts/test.sh integration
 ```
 
-The script copies the checkout into a temporary `ansible_collections/maclucky/pushward` tree and runs `ansible-test` from `uvx`, with `--venv`, so it needs [uv](https://docs.astral.sh/uv/) and nothing else. `ANSIBLE_CORE='ansible-core==2.15.*' ANSIBLE_TEST_PYTHON=3.11 scripts/test.sh units` runs against another ansible-core. The integration test runs real playbooks against localhost and a fake API.
+The script copies the checkout into a temporary `ansible_collections/maclucky/pushward` tree and runs `ansible-test` from `uvx`, with `--venv`, so it needs [uv](https://docs.astral.sh/uv/) and nothing else. `ANSIBLE_CORE='ansible-core==2.16.*' ANSIBLE_TEST_PYTHON=3.12 scripts/test.sh units` runs against another ansible-core. The unit tests need ansible-core 2.16 or later (older `ansible-test` releases run them through a pytest plugin that current pytest breaks). The integration test runs real playbooks against localhost and a fake API, on ansible-core 2.13 and later.
 
 ## License
 

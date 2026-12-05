@@ -7,7 +7,7 @@
 # copied (without what .gitignore lists) into a temp tree with that layout and the tests run there.
 # ansible-test comes from uvx and makes its own venvs, so nothing is installed globally.
 #
-#   ANSIBLE_CORE='ansible-core==2.22.*' package spec for uvx, e.g. 'ansible-core==2.15.*'
+#   ANSIBLE_CORE='ansible-core==2.22.*' package spec for uvx, e.g. 'ansible-core==2.16.*'
 #   ANSIBLE_TEST_PYTHON=3.13            Python for ansible-test and the venvs it makes
 #   KEEP=1                              keep the temp tree after a passing run
 #

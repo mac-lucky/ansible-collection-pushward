@@ -5,8 +5,11 @@ from __future__ import annotations
 
 import itertools
 import json
+import os
+import re
 import socket
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -333,7 +336,8 @@ def test_failure_notification(monkeypatch):
     cb.v2_playbook_on_play_start(deploy)
     cb.v2_playbook_on_stats(FakeStats(web1={'ok': 3, 'changed': 1}, web2={'ok': 1, 'failures': 1}, db1={'dark': 1}))
 
-    assert api.kinds()[-1] == 'notify'
+    kinds = api.kinds()
+    assert kinds.index('notify') < kinds.index('end')  # the alert goes out before the card's end
     note = api.of('notify')[0]
     assert note['title'] == 'site failed on 2 hosts'
     assert note['body'].splitlines() == [
@@ -392,6 +396,26 @@ def test_nothing_is_sent_while_the_card_stays_the_same(monkeypatch):
         cb.v2_runner_on_ok(FakeResult('web1'))  # same host again: the card does not change
         pump(cb)
     assert api.kinds() == ['create', 'update', 'update']
+
+
+def test_a_long_quiet_task_keeps_the_activity_alive(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_playbook_on_task_start(deploy.tasks[0], False)
+    pump(cb)
+    minutes = pw.KEEPALIVE // 60
+    for _i in range(minutes - 1):
+        clock.advance(60)
+        pump(cb)
+    assert api.kinds() == ['create', 'update']
+    clock.advance(60)
+    pump(cb)
+    assert api.kinds() == ['create', 'update', 'update']
+    assert api.of('update')[1] == api.of('update')[0]  # the same card, resent
+    # Even two keepalives lost in a row leave the server's stale timer short of ending the run.
+    assert 3 * pw.KEEPALIVE <= pw.STALE_TTL
 
 
 def test_update_interval_has_a_floor(monkeypatch):
@@ -467,6 +491,58 @@ def test_hide_hosts_keeps_every_host_name_local(monkeypatch):
     assert note['title'] == 'fleet failed on 2 hosts'
     assert note['body'].splitlines()[0] == '1 host failed, 1 unreachable, 1 changed'
     assert display.warnings == []
+
+
+def test_hide_hosts_covers_a_playbook_named_after_a_host(monkeypatch):
+    cb, api, display, clock = make_callback(monkeypatch, hide_hosts=True, notify_on=['always'])
+    play = FakePlay('Patch', tasks=[FakeTask('apt')], inventory=['db01', 'web01'])
+    cb.v2_playbook_on_start(FakePlaybook('/srv/playbooks/db01.yml', [play]))
+    run_ok(cb, play, ['db01'])
+    pump(cb)
+    cb.v2_playbook_on_stats(FakeStats(db01={'failures': 1}))
+
+    assert 'db01' not in json.dumps(api.calls).lower()
+    create = api.of('create')[0]
+    assert create['name'] == 'ansible'
+    assert re.match(r'^ansible-[0-9a-f]{6}$', create['slug'])
+    note = api.of('notify')[0]
+    assert note['title'] == 'ansible failed on 1 host'
+    assert note['thread_id'] == 'ansible'
+    assert display.warnings == []
+
+
+@pytest.mark.parametrize('path, options, name, slug, thread', [
+    ('web01-upgrade.yml', {}, '[host]-upgrade', r'ansible-host-upgrade-[0-9a-f]{6}', 'ansible-host-upgrade'),
+    ('site.yml', {'name': 'Upgrade WEB01.example.com', 'slug': 'web01-nightly'},
+     'Upgrade [host].example.com', 'host-nightly', 'ansible-upgrade-host-example-com'),
+    ('site.yml', {'name': 'web01'}, 'ansible', r'ansible-site-[0-9a-f]{6}', 'ansible'),
+])
+def test_hide_hosts_scrubs_names_and_slugs(monkeypatch, path, options, name, slug, thread):
+    cb, api, _display, _clock = make_callback(monkeypatch, hide_hosts=True, notify_on=['always'], **options)
+    play = FakePlay('Patch', tasks=[FakeTask('apt')], inventory=['web01'])
+    cb.v2_playbook_on_start(FakePlaybook(path, [play]))
+    run_ok(cb, play, ['web01'])
+    cb.v2_playbook_on_stats(FakeStats(web01={'ok': 1}))
+    create = api.of('create')[0]
+    assert create['name'] == name
+    assert re.fullmatch(slug, create['slug']) and pw.SLUG_RE.match(create['slug'])
+    assert {path for method, path, _body in api.calls if method == 'PATCH'} == {f"/activities/{create['slug']}"}
+    assert api.of('notify')[0]['thread_id'] == thread
+    assert 'web01' not in json.dumps(api.calls).lower()
+
+
+@pytest.mark.parametrize('text, expected', [
+    ('Wait for web01.example.com', 'Wait for [host].example.com'),
+    ('Wait for mirror.web01.lan', 'Wait for mirror.[host].lan'),
+    ('Restart WEB01', 'Restart [host]'),
+    ('web01-upgrade and web01_upgrade', '[host]-upgrade and [host]_upgrade'),
+    ('ping db-1.', 'ping [host].'),
+    ('web012, db-10 and website stay', 'web012, db-10 and website stay'),
+])
+def test_scrubber_catches_host_names_inside_longer_names(text, expected):
+    scrub = pw._Scrubber()
+    scrub.add(['web01', 'db-1', 'web'])
+    assert scrub(text) == expected
 
 
 def test_api_key_is_never_displayed(monkeypatch):
@@ -587,7 +663,7 @@ def test_http_failures_never_raise_and_warn_once(monkeypatch, case):
             assert 'refused' in display.warnings[0]
         if case == '429':
             kinds = [FakeApi.kind(m, p, b) for m, p, b, _h in recorder.requests]
-            assert kinds == ['create', 'update', 'end', 'notify']  # no updates after the 429, end still once
+            assert kinds == ['create', 'update', 'notify', 'end']  # no updates after the 429, end still once
             assert 'HTTP 429' in display.warnings[0]
             assert recorder.requests[0][3]['Authorization'] == f'Bearer {KEY}'
     finally:
@@ -795,16 +871,78 @@ def test_stats_of_a_second_playbook_only_count_that_playbook():
     assert result.hosts == ['web1', 'web2']
 
 
-def test_interrupted_run_ends_the_card(monkeypatch):
+def test_interrupted_run_ends_the_card_and_notifies(monkeypatch):
     cb, api, _display, _clock = make_callback(monkeypatch)
     book, deploy, _verify = two_play_book()
     cb.v2_playbook_on_start(book)
     cb.v2_playbook_on_play_start(deploy)
     pump(cb)
     cb._on_exit()
+    assert api.kinds() == ['create', 'update', 'notify', 'end']
     end = api.of('end')[0]['content']
     assert end['state'] == 'Interrupted' and end['accent_color'] == 'orange'
-    assert api.of('notify') == []
+    note = api.of('notify')[0]
+    assert note['title'] == 'site did not finish'
+    assert note['body'] == 'Stopped in play 1 of 2: Deploy app'
+
+
+def test_a_broken_drift_check_still_notifies(monkeypatch):
+    # An Ansible error (a missing vars file, an undefined variable in a play keyword) ends the run
+    # without a recap; with no card in check mode the notification is the only thing that can say so.
+    cb, api, display, _clock = make_callback(monkeypatch, check=True, activity='apply', notify_on=['changed', 'failed'])
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_runner_on_failed(FakeResult('web2'))
+    cb.v2_runner_on_unreachable(FakeResult('db1'))
+    cb._on_exit()
+    assert api.kinds() == ['notify']
+    note = api.of('notify')[0]
+    assert note['title'] == 'site did not finish'
+    assert note['body'].splitlines() == [
+        'Stopped in play 1 of 2: Deploy app',
+        'Failed before that: web2',
+        'Unreachable before that: db1',
+        'Check mode',
+    ]
+    assert note['thread_id'] == 'ansible-site'
+    assert display.warnings == []
+
+
+def test_a_run_that_stops_before_its_first_play(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch, activity='never')
+    book, _deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb._on_exit()
+    assert api.kinds() == ['notify']
+    assert api.of('notify')[0]['body'] == 'Stopped before the first play'
+
+
+@pytest.mark.parametrize('notify_on, sent', [
+    (['failed'], True),
+    (['always'], True),
+    (['changed', 'failed'], True),
+    (['changed'], False),
+    (['never'], False),
+    (['failed', 'never'], False),
+])
+def test_stopped_run_notify_on_rules(notify_on, sent):
+    progress = {'play': 2, 'plays': 3, 'label': 'Configure', 'failed': ['web2'], 'unreachable': []}
+    note = pw.build_stopped_notification('site', 'ansible-site', False, notify_on, progress, False)
+    assert (note is not None) == sent
+    hidden = pw.build_stopped_notification('site', 'ansible-site', False, ['failed'], progress, True)
+    assert hidden['body'].splitlines() == ['Stopped in play 2 of 3: Configure', '1 host failed before that']
+
+
+def test_stats_after_a_finished_run_do_not_send_a_second_notification(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+    cb._on_exit()
+    assert api.kinds().count('notify') == 1
+    assert api.of('notify')[0]['title'] == 'site failed on 1 host'
 
 
 def test_background_thread_sends_and_flushes(monkeypatch):
@@ -819,11 +957,41 @@ def test_background_thread_sends_and_flushes(monkeypatch):
         run_ok(cb, deploy, ['web1'])
         cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
         kinds = [FakeApi.kind(m, p, b) for m, p, b, _h in recorder.requests]
-        assert kinds[0] == 'create' and kinds[-2:] == ['end', 'notify']
+        assert kinds[0] == 'create' and kinds[-1] == 'end'
+        assert kinds.index('notify') < kinds.index('end')
         assert display.warnings == []
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_a_slow_api_still_gets_the_notification_out(monkeypatch):
+    # Every request takes 0.85s and the run ends while the create is on its way. The notification
+    # goes out right after it, well inside the wait at the end, whatever happens to the card.
+    class SlowApi(FakeApi):
+        def send(self, method, path, body):
+            time.sleep(0.85)
+            return super().send(method, path, body)
+
+    cb, api, _display, _clock = make_callback(monkeypatch, api=SlowApi(), timeout=1)
+    cb.start_threads = True
+    cb.clock = pw.time.monotonic
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 1}, web2={'failures': 1}))
+    kinds = api.kinds()
+    assert 'notify' in kinds, kinds
+    assert api.of('notify')[0]['title'] == 'site failed on 1 host'
+    assert 'end' not in kinds or kinds.index('notify') < kinds.index('end')
+
+
+def test_user_agent_version_matches_galaxy_yml():
+    root = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', '..', '..')
+    with open(os.path.join(root, 'galaxy.yml'), encoding='utf-8') as handle:
+        version = re.search(r'^version:\s*(\S+)', handle.read(), re.M).group(1)
+    assert pw.COLLECTION_VERSION == version
+    assert pw.USER_AGENT.startswith(f'maclucky.pushward/{version} ')
 
 
 # options as Ansible loads them
@@ -844,11 +1012,18 @@ def test_options_come_from_env(monkeypatch):
     assert cb.get_option('update_interval') == 10
 
 
-def test_invalid_option_value_does_not_raise(monkeypatch):
+@pytest.mark.parametrize('env, value', [
+    ('PUSHWARD_ANSIBLE_ACTIVITY', 'sometimes'),
+    ('PUSHWARD_ANSIBLE_ACTIVITY', 'Apply'),
+    ('PUSHWARD_ANSIBLE_NOTIFY_ON', 'changed,Failed'),
+])
+def test_invalid_option_value_does_not_raise(monkeypatch, env, value):
+    # Ansible checks the choices itself, case-sensitively and per list element, so a value outside
+    # them switches the callback off with one warning instead of reaching the plugin.
     from ansible.plugins.loader import callback_loader
 
     monkeypatch.setenv('PUSHWARD_API_TOKEN', KEY)
-    monkeypatch.setenv('PUSHWARD_ANSIBLE_ACTIVITY', 'sometimes')
+    monkeypatch.setenv(env, value)
     display = FakeDisplay()
     cb = callback_loader.get('maclucky.pushward.pushward')
     cb._display = display

@@ -1,0 +1,16 @@
+---
+- name: Look around
+  hosts: good
+  gather_facts: false
+  tasks:
+    - name: Nothing to change
+      ansible.builtin.debug:
+        msg: fine
+
+- name: Reach the next group
+  hosts: "{{ next_group }}"
+  gather_facts: false
+  tasks:
+    - name: Never runs
+      ansible.builtin.debug:
+        msg: never

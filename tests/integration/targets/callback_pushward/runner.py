@@ -187,7 +187,20 @@ def main():
     note = notes[0]['body']
     check(note['title'] == 'broken failed on 2 hosts', f"title {note['title']}", output)
     check('Failed: broken' in note['body'] and 'Unreachable: gone' in note['body'], f"body {note['body']}", output)
-    check(requests[-1]['path'] == '/notifications', 'the notification comes after the end', output)
+    check(requests.index(notes[0]) < requests.index(end), 'the notification goes out before the end', output)
+
+    # The same run with hide_hosts: the playbook is named after a host, and no host name may leave.
+    code, output = runner.run('broken.yml', extra_env=dict(up, PUSHWARD_ANSIBLE_HIDE_HOSTS='true'))
+    requests = api.take()
+    check(code == baseline, f'hide_hosts changed the exit code: {code} != {baseline}', output)
+    create, _updates, end = check_lifecycle(requests, output)
+    for request in requests:
+        for host in ('alpha', 'beta', 'broken', 'gone'):
+            check(host not in request['raw'].lower(), f'host {host} left the machine: {request["raw"]}', output)
+    check(create['body']['name'] == 'ansible', f"activity name {create['body']['name']}", output)
+    check(end['body']['content']['accent_color'] == 'red', 'red end with hide_hosts', output)
+    notes = notifications(requests)
+    check(len(notes) == 1 and notes[0]['body']['title'] == 'ansible failed on 2 hosts', f'hidden notification {notes}', output)
 
     # A scheduled drift check: --check with activity=apply and notify_on=changed.
     drift_env = dict(up, PUSHWARD_ANSIBLE_ACTIVITY='apply', PUSHWARD_ANSIBLE_NOTIFY_ON='changed')
@@ -201,6 +214,21 @@ def main():
     check(note['title'] == 'drift: 2 hosts would change', f"title {note['title']}", output)
     check('Would change: alpha, beta' in note['body'], f"body {note['body']}", output)
     check(not os.path.exists(os.path.join(workdir, 'alpha.txt')), 'check mode changed nothing', output)
+
+    # A drift check that breaks on an Ansible error gets no recap, but still says so: with
+    # notify_on=changed,failed a run that stops counts as failed.
+    nightly_env = dict(drift_env, PUSHWARD_ANSIBLE_NOTIFY_ON='changed,failed')
+    baseline, baseline_output = runner.run('unfinished.yml', callback=False, args=('--check',))
+    code, output = runner.run('unfinished.yml', extra_env=nightly_env, args=('--check',))
+    requests = api.take()
+    check(baseline != 0, f'unfinished.yml stops on an error without the callback, got {baseline}', baseline_output)
+    check(code == baseline, f'the callback changed the exit code: {code} != {baseline}', output)
+    check(activity_requests(requests) == [], 'activity=apply sends no Live Activity in check mode', output)
+    notes = notifications(requests)
+    check(len(notes) == 1, f'one notification for the broken run, got {len(notes)}', output)
+    note = notes[0]['body']
+    check(note['title'] == 'unfinished did not finish', f"title {note['title']}", output)
+    check(note['body'].startswith('Stopped in play ') and note['body'].endswith('Check mode'), f"body {note['body']}", output)
 
     # The API is down: the playbook's own exit code stays (2 for a failed host, 0 otherwise), with a single warning.
     down = {'PUSHWARD_API_URL': closed_port_url(), 'PUSHWARD_ANSIBLE_NOTIFY_ON': 'always'}
