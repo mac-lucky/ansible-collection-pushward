@@ -1,0 +1,8 @@
+---
+- name: Long run
+  hosts: alpha
+  gather_facts: false
+  tasks:
+    - name: Work for a while
+      ansible.builtin.pause:
+        seconds: 30

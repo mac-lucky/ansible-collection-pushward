@@ -177,6 +177,7 @@ class FakeStats:
 @pytest.fixture(autouse=True)
 def _quiet(monkeypatch):
     monkeypatch.setattr(pw.atexit, 'register', lambda func: None)
+    monkeypatch.setattr(pw.CallbackModule, 'stop_signals', ())
     monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False))
 
 
@@ -1367,3 +1368,89 @@ def test_added_hosts_reads_only_add_host_results():
         _result = {'add_host': {'host_name': 'old01'}}
 
     assert pw._added_hosts(OldResult()) == ['old01']
+
+
+# Ctrl-C, SIGTERM and SIGHUP
+
+
+def test_ctrl_c_during_the_end_wait_keeps_the_exit_code(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+
+    def interrupted(self, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(pw._Sender, 'wait', interrupted)
+    cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))  # no KeyboardInterrupt reaches Ansible here
+    # A playbook that would follow in the same command is interrupted at its start.
+    with pytest.raises(KeyboardInterrupt):
+        cb.v2_playbook_on_start(two_play_book()[0])
+    assert cb._sender is None
+
+
+class FakeSignals:
+    def __init__(self, monkeypatch, handlers):
+        self.handlers = dict(handlers)
+        self.kills = []
+        monkeypatch.setattr(pw.signal, 'getsignal', lambda signum: self.handlers.get(signum, pw.signal.SIG_DFL))
+        monkeypatch.setattr(pw.signal, 'signal', self.install)
+        monkeypatch.setattr(pw.os, 'kill', lambda pid, signum: self.kills.append((pid, signum)))
+
+    def install(self, signum, handler):
+        self.handlers[signum] = handler
+
+    def send(self, signum):
+        self.handlers[signum](signum, None)
+
+
+def test_sigterm_ends_the_run_then_hands_the_signal_on(monkeypatch):
+    previous = []
+
+    def tqm(signum, frame):
+        previous.append(signum)
+
+    signals = FakeSignals(monkeypatch, {pw.signal.SIGTERM: tqm})
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    cb.stop_signals = ('SIGTERM', 'SIGHUP')
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+    assert signals.handlers[pw.signal.SIGTERM] is not tqm
+    signals.send(pw.signal.SIGTERM)
+    assert api.kinds() == ['create', 'update', 'notify', 'end']
+    assert api.of('notify')[0]['title'] == 'site did not finish'
+    assert api.of('end')[0]['content']['state'] == 'Interrupted'
+    assert previous == [pw.signal.SIGTERM]  # ansible-core's own handler runs next
+    assert signals.handlers[pw.signal.SIGTERM] is tqm  # and a second signal goes straight to it
+    assert signals.kills == []
+
+
+def test_sighup_with_the_default_action_still_kills_the_process(monkeypatch):
+    signals = FakeSignals(monkeypatch, {pw.signal.SIGTERM: pw.signal.SIG_IGN})
+    cb, api, _display, _clock = make_callback(monkeypatch, activity='never')
+    cb.stop_signals = ('SIGTERM', 'SIGHUP')
+    book, _deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    assert signals.handlers[pw.signal.SIGTERM] == pw.signal.SIG_IGN  # an ignored signal stays ignored
+    signals.send(pw.signal.SIGHUP)
+    assert api.kinds() == ['notify']
+    assert signals.handlers[pw.signal.SIGHUP] == pw.signal.SIG_DFL
+    assert signals.kills == [(os.getpid(), pw.signal.SIGHUP)]
+
+
+def test_a_signal_in_a_forked_worker_sends_nothing(monkeypatch):
+    signals = FakeSignals(monkeypatch, {})
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    cb.stop_signals = ('SIGHUP',)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+    cb._pid = -1  # as in a worker forked from the controller
+    signals.send(pw.signal.SIGHUP)
+    cb._on_exit()
+    assert api.kinds() == ['create', 'update']
+    assert signals.kills == [(os.getpid(), pw.signal.SIGHUP)]

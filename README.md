@@ -59,7 +59,7 @@ Each option can be set with an environment variable, or in `ansible.cfg` under `
 
 `notify_on=failed` sends "site failed on 2 hosts" with the failed and unreachable hosts in the body. `changed` sends "site changed 3 hosts", or "site: 3 hosts would change" in check mode. `always` sends one after every run, "site finished" when nothing else applies.
 
-A run that stops before its recap, on Ctrl-C or an Ansible error such as an undefined variable in a play, counts as failed: `failed` and `always` send "site did not finish" with the play it stopped in and the hosts that had failed by then.
+A run that stops before its recap, on Ctrl-C, SIGTERM, SIGHUP or an Ansible error such as an undefined variable in a play, counts as failed: `failed` and `always` send "site did not finish" with the play it stopped in and the hosts that had failed by then.
 
 ## What leaves the machine
 
@@ -93,7 +93,9 @@ Every run gets its own activity, which PushWard deletes an hour after it ends. I
 
 ## When the API is down
 
-A failed request, a refused key or a timeout costs you one warning line. The playbook carries on, and its result and exit code are its own. Requests are sent from a background thread, so the playbook never waits on the network while it runs. At the end the plugin waits at most twice `timeout` plus 2 seconds: enough for a request already on its way and then the notification, which goes out before the card's end. Ctrl-C ends the card as "Interrupted".
+A failed request, a refused key or a timeout costs you one warning line. The playbook carries on, and its result and exit code are its own. Requests are sent from a background thread, so the playbook never waits on the network while it runs. At the end the plugin waits at most twice `timeout` plus 2 seconds: enough for a request already on its way and then the notification, which goes out before the card's end. Ctrl-C during that wait stops it and leaves the exit code alone.
+
+Ctrl-C ends the card as "Interrupted". So do SIGTERM and SIGHUP, which is how a cancelled AWX or CI job, `timeout` or a closed SSH session stops a playbook: the plugin takes up to 3 seconds to send the notification and end the card, then Ansible stops the way it would have, with the same exit status. A run killed with SIGKILL cannot report anything, and its card shows the last task until PushWard ends it four hours after the last update.
 
 ## Limits
 

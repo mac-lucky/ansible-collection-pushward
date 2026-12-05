@@ -8,11 +8,13 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -60,6 +62,11 @@ class FakeApi:
             requests, self.requests = self.requests, []
         return requests
 
+    def started(self):
+        """Whether the card is up: the start went out."""
+        with self.lock:
+            return any(r['method'] == 'PATCH' for r in self.requests)
+
 
 def closed_port_url():
     with socket.socket() as sock:
@@ -97,7 +104,7 @@ class Runner:
         match = re.search(r'core (\d+)\.(\d+)', version)
         self.core = (int(match.group(1)), int(match.group(2))) if match else (99, 0)
 
-    def run(self, playbook, callback=True, extra_env=None, args=()):
+    def command(self, playbook, callback=True, extra_env=None, args=()):
         env = dict(os.environ)
         for name in list(env):
             if name.startswith('PUSHWARD_'):
@@ -117,10 +124,45 @@ class Runner:
         env.update(extra_env or {})
         command = [self.playbook_bin, '-i', self.inventory, os.path.join(HERE, 'playbooks', playbook),
                    '-e', f'marker={MARKER}', '-e', f'drift_dir={self.workdir}', *args]
+        return command, env
+
+    def run(self, playbook, callback=True, extra_env=None, args=()):
+        command, env = self.command(playbook, callback, extra_env, args)
         result = subprocess.run(command, env=env, capture_output=True, text=True, timeout=300, check=False)
         output = result.stdout + result.stderr
         print(f'--- {playbook} callback={callback} {" ".join(args)} -> exit {result.returncode}')
         return result.returncode, output
+
+    def signalled(self, playbook, signum, callback=True, extra_env=None, ready=None):
+        """Run a playbook and send it signum once ready() says so (or after 3 seconds).
+
+        Returns the exit code, the output and the seconds the playbook took to stop after the signal.
+        The output goes to a file, not a pipe: ansible-core before 2.14 leaves its workers running
+        after a SIGTERM, and they would hold a pipe open until their task ends.
+        """
+        command, env = self.command(playbook, callback, extra_env)
+        with tempfile.TemporaryFile(mode='w+', encoding='utf-8') as log:
+            process = subprocess.Popen(command, env=env, stdout=log, stderr=subprocess.STDOUT, text=True)
+            try:
+                deadline = time.monotonic() + 60
+                if ready is None:
+                    time.sleep(3)
+                else:
+                    while not ready() and time.monotonic() < deadline:
+                        time.sleep(0.1)
+                    time.sleep(1)
+                process.send_signal(signum)
+                sent = time.monotonic()
+                process.wait(timeout=60)
+                took = time.monotonic() - sent
+            finally:
+                if process.poll() is None:
+                    process.kill()
+                    process.wait()
+            log.seek(0)
+            output = log.read()
+        print(f'--- {playbook} callback={callback} {signal.Signals(signum).name} -> exit {process.returncode} after {took:.1f}s')
+        return process.returncode, output, took
 
 
 def check(condition, message, output=''):
@@ -297,6 +339,20 @@ def main():
         warnings = [line for line in output.splitlines() if 'PushWard:' in line]
         check(len(warnings) == 1, f'one warning with the API down, got {warnings}', output)
         check(KEY not in output, 'the key never shows up in the output', output)
+
+    # SIGTERM (a cancelled AWX or CI job, timeout) skips atexit. The run still notifies and ends its
+    # card, within the 3 seconds it allows itself, and then dies of the signal as it would have.
+    baseline, baseline_output, _took = runner.signalled('longrun.yml', signal.SIGTERM, callback=False)
+    code, output, took = runner.signalled('longrun.yml', signal.SIGTERM, extra_env=up, ready=api.started)
+    requests = api.take()
+    check(baseline == -signal.SIGTERM, f'longrun.yml dies of SIGTERM without the callback, got {baseline}', baseline_output)
+    check(code == baseline, f'the callback changed the exit status after SIGTERM: {code} != {baseline}', output)
+    check(took < 6, f'stopping took {took:.1f}s after SIGTERM', output)
+    _create, _updates, end = check_lifecycle(requests, output)
+    check(end['body']['content']['state'] == 'Interrupted', f"interrupted end, got {end['body']['content']['state']}", output)
+    notes = notifications(requests)
+    check(len(notes) == 1 and notes[0]['body']['title'] == 'longrun did not finish', f'stopped-run notification {notes}', output)
+    check(requests.index(notes[0]) < requests.index(end), 'the notification goes out before the end', output)
 
     api.server.shutdown()
     shutil.rmtree(workdir, ignore_errors=True)

@@ -68,8 +68,8 @@ options:
       - When to send a notification at the end of the run.
       - V(failed) when a host failed or was unreachable, V(changed) when a host changed (in check mode,
         when a host would change), V(always) after every run, V(never) for no notification at all.
-      - A run that stops before its recap (Ctrl-C, an Ansible error) counts as failed, so V(failed)
-        and V(always) send a notification such as C(site did not finish) for it.
+      - A run that stops before its recap (Ctrl-C, SIGTERM, SIGHUP, an Ansible error) counts as failed,
+        so V(failed) and V(always) send a notification such as C(site did not finish) for it.
     type: list
     elements: str
     default:
@@ -162,6 +162,10 @@ notes:
   - After an HTTP 429 the run sends no more updates, and at the end it deletes the activity instead of
     ending it, so the card does not stay on the phone as a running playbook. A delete does not count
     against the quota. The notification, which has a quota of its own, still goes out.
+  - A run stopped by SIGTERM or SIGHUP (a cancelled AWX or CI job, C(timeout), a closed SSH session)
+    takes up to 3 seconds to send its notification and end the card, then stops the way Ansible
+    would have. A run killed with SIGKILL sends nothing, and its card stays until PushWard ends it
+    4 hours after the last update.
 seealso:
   - name: PushWard
     description: Live Activities, widgets and notifications for your own services.
@@ -176,6 +180,7 @@ import math
 import os
 import re
 import secrets
+import signal
 import socket
 import threading
 import time
@@ -216,6 +221,8 @@ DEFAULT_MAX_UPDATES = 12
 MIN_UPDATES = 3         # the create, the start and the end
 CREATE_TRIES = 3
 RECHECK = 1.0           # how soon an unchanged card is looked at again once an update is due
+SIGNAL_WAIT = 3.0       # how long a SIGTERM or SIGHUP waits for the notification and the end
+STOP_SIGNALS = ('SIGTERM', 'SIGHUP')
 ICON = 'mdi:server-network'  # in the MDI tables of both the iOS and the Android app
 HIDDEN_TASK = 'Hidden task'
 HOST_PLACEHOLDER = '[host]'
@@ -555,7 +562,8 @@ class _Run:
     """What the card shows, fed by the callback events and read by the sender thread."""
 
     def __init__(self, play_keys, labels, check_mode, hide_hosts, scrubber=None):
-        self._lock = threading.Lock()
+        # Reentrant: a SIGTERM handler reads the run on the main thread, maybe while it holds the lock.
+        self._lock = threading.RLock()
         self._keys = list(play_keys)
         self._labels = list(labels)
         self._check = check_mode
@@ -1158,6 +1166,7 @@ class CallbackModule(CallbackBase):
     api_class = _Api
     start_threads = True
     clock = staticmethod(time.monotonic)
+    stop_signals = STOP_SIGNALS
 
     def __init__(self, display=None, options=None):
         self._broken = False
@@ -1169,6 +1178,9 @@ class CallbackModule(CallbackBase):
         self._settings = None
         self._stats_before = None
         self._exit_hook = False
+        self._signals_caught = False
+        self._pid = os.getpid()
+        self._pending_interrupt = False
         self._inventory = None
         self._inventory_size = 0
         self._notify_on = set()
@@ -1271,34 +1283,82 @@ class CallbackModule(CallbackBase):
             'timeout': timeout,
         }
 
-    def _close_run(self, end_card, notification):
+    def _close_run(self, end_card, notification, bound=None, quiet=False):
         sender, self._sender = self._sender, None
         self._run = None
         self._inventory = None
         if sender is None:
             return
         sender.finish(end_card, notification)
-        # Room for a request already on its way and then the notification, which goes next.
-        timeout = self._settings['timeout'] if self._settings else 5
-        bound = 2 * timeout + 2
-        if not sender.wait(bound):
-            sender.warn(f'PushWard: gave up waiting for the API after {bound:g}s')
-        self._show(sender.take_messages())
+        if bound is None:
+            # Room for a request already on its way and then the notification, which goes next.
+            timeout = self._settings['timeout'] if self._settings else 5
+            bound = 2 * timeout + 2
+        try:
+            if not sender.wait(bound):
+                sender.warn(f'PushWard: gave up waiting for the API after {bound:g}s')
+        except KeyboardInterrupt:
+            # Ctrl-C during the wait: the run is over and its exit code stands. A playbook that
+            # would follow in the same command is interrupted at its start instead.
+            self._pending_interrupt = True
+        if not quiet:
+            self._show(sender.take_messages())
 
-    def _close_stopped_run(self):
+    def _close_stopped_run(self, bound=None, quiet=False):
         """End a run that never got its recap: the card as Interrupted, the notification as failed."""
         run = self._run
         notification = build_stopped_notification(self._name, self._thread_id, self._check_mode, self._notify_on,
                                                   run.progress(), self._settings['hide_hosts'])
-        self._close_run(run.interrupted_card(), notification)
+        self._close_run(run.interrupted_card(), notification, bound, quiet)
 
     def _on_exit(self):
         """Ctrl-C and errors skip v2_playbook_on_stats: still end the card and say so."""
         try:
-            if self._sender is not None and self._run is not None and not self._broken:
+            if os.getpid() == self._pid and self._sender is not None and self._run is not None and not self._broken:
                 self._close_stopped_run()
         except Exception:  # pylint: disable=broad-except
             pass
+
+    def _catch_stop_signals(self):
+        """SIGTERM and SIGHUP skip atexit, so they get a handler that ends the run first.
+
+        It wraps whatever handles the signal at playbook start (ansible-core's task queue manager
+        for SIGTERM, the default for SIGHUP) and hands the signal on to it, so Ansible stops the way
+        it would have. An ignored signal stays ignored.
+        """
+        if self._signals_caught:
+            return
+        self._signals_caught = True
+        if threading.current_thread() is not threading.main_thread():
+            return
+        self._pid = os.getpid()
+        for name in self.stop_signals:
+            signum = getattr(signal, name, None)
+            if signum is None:
+                continue
+            try:
+                previous = signal.getsignal(signum)
+                if previous is None or previous == signal.SIG_IGN:
+                    continue
+                signal.signal(signum, functools.partial(self._on_stop_signal, previous))
+            except (ValueError, OSError, RuntimeError):
+                continue
+
+    def _on_stop_signal(self, previous, signum, frame):
+        try:
+            signal.signal(signum, previous)  # a second signal goes straight through
+        except (ValueError, OSError, RuntimeError):
+            pass
+        if os.getpid() == self._pid:
+            try:
+                if self._sender is not None and self._run is not None and not self._broken:
+                    self._close_stopped_run(bound=SIGNAL_WAIT, quiet=True)
+            except Exception:  # pylint: disable=broad-except
+                pass
+        if callable(previous):
+            previous(signum, frame)
+        else:
+            os.kill(os.getpid(), signum)
 
     def _refresh_hosts(self):
         """Hosts that add_host or refresh_inventory brought in are host names from the next task on."""
@@ -1317,6 +1377,9 @@ class CallbackModule(CallbackBase):
 
     @_guarded
     def v2_playbook_on_start(self, playbook):
+        if self._pending_interrupt:
+            self._pending_interrupt = False
+            raise KeyboardInterrupt
         if self._sender is not None and self._run is not None:
             self._close_stopped_run()
         settings = self._read_settings()
@@ -1381,6 +1444,7 @@ class CallbackModule(CallbackBase):
         if not self._exit_hook:
             self._exit_hook = True
             atexit.register(self._on_exit)
+        self._catch_stop_signals()
 
     @_guarded
     def v2_playbook_on_play_start(self, play):
