@@ -39,7 +39,10 @@ options:
       - section: callback_pushward
         key: api_key
   api_url:
-    description: Base URL of the PushWard API.
+    description:
+      - Base URL of the PushWard API.
+      - It must start with C(https://). Plain C(http://) is accepted for C(localhost) only, so the key
+        never crosses a network in the clear.
     type: str
     default: https://api.pushward.app
     env:
@@ -402,6 +405,27 @@ def _added_hosts(result):
         if isinstance(info, Mapping) and info.get('host_name'):
             names.append(str(info['host_name']))
     return names
+
+
+def _loopback(host):
+    if host == 'localhost':
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _url_allowed(url):
+    """The key may go to https:// anywhere, and to plain http:// on this machine only."""
+    try:
+        parts = urllib.parse.urlsplit(url)
+        host = parts.hostname or ''
+    except ValueError:
+        return False
+    if parts.scheme == 'https':
+        return bool(host)
+    return parts.scheme == 'http' and _loopback(host)
 
 
 def _tag_filtering():
@@ -1251,8 +1275,8 @@ class CallbackModule(CallbackBase):
             self._say_once('badkey', 'PushWard: the API key contains spaces or control characters, nothing is sent')
             return None
         url = str(self._option('api_url', DEFAULT_API_URL) or DEFAULT_API_URL).strip()
-        if not url.lower().startswith(('https://', 'http://')):
-            self._say_once('badurl', 'PushWard: api_url must start with https://, nothing is sent')
+        if not _url_allowed(url):
+            self._say_once('badurl', 'PushWard: api_url must start with https:// (http:// only for localhost), nothing is sent')
             return None
         # Ansible's config manager already refused any activity or notify_on value outside the
         # documented choices (set_options failed above), so both are known values here.

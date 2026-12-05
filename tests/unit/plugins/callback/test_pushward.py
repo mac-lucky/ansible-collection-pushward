@@ -1454,3 +1454,30 @@ def test_a_signal_in_a_forked_worker_sends_nothing(monkeypatch):
     cb._on_exit()
     assert api.kinds() == ['create', 'update']
     assert signals.kills == [(os.getpid(), pw.signal.SIGHUP)]
+
+
+# the API URL and the notification size
+
+
+@pytest.mark.parametrize('url, allowed', [
+    ('https://api.pushward.app', True),
+    ('HTTPS://api.pushward.app/', True),
+    ('http://localhost:8080', True),
+    ('http://127.0.0.1:9', True),
+    ('http://[::1]:9', True),
+    ('http://api.pushward.app', False),
+    ('http://10.0.0.5', False),
+    ('ftp://api.pushward.app', False),
+    ('https://', False),
+    ('api.pushward.app', False),
+])
+def test_plain_http_is_refused_except_on_localhost(monkeypatch, url, allowed):
+    cb, api, display, _clock = make_callback(monkeypatch, api_url=url)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+    assert bool(api.calls) == allowed
+    assert (display.warnings == []) == allowed
+    if not allowed:
+        assert 'https://' in display.warnings[0]

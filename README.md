@@ -45,7 +45,7 @@ Each option can be set with an environment variable, or in `ansible.cfg` under `
 | Option | Environment variable | Default | |
 |---|---|---|---|
 | `api_key` | `PUSHWARD_API_TOKEN` | | integration key (`hlk_...`) |
-| `api_url` | `PUSHWARD_API_URL` | `https://api.pushward.app` | |
+| `api_url` | `PUSHWARD_API_URL` | `https://api.pushward.app` | `https://`, or `http://` for localhost only |
 | `activity` | `PUSHWARD_ANSIBLE_ACTIVITY` | `always` | `always`, `apply` (none in `--check` runs) or `never` |
 | `notify_on` | `PUSHWARD_ANSIBLE_NOTIFY_ON` | `failed` | comma-separated: `failed`, `changed`, `always`, `never` |
 | `name` | `PUSHWARD_ANSIBLE_NAME` | playbook file name | shown on the card and in the notification |
@@ -67,7 +67,7 @@ Play names, task names, host names and counts, and nothing else. Task results, v
 
 With `hide_hosts` on, host names stay local: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`. That covers the first label of a dotted name too (`db01` for `db01.prod.example.com`, which is what `inventory_hostname_short` gives), and hosts that `add_host` or `refresh_inventory` bring in while the playbook runs. The same goes for the activity name and the slug, so `db01.yml` run against a host called `db01` shows up as "ansible", and a `slug` of `db01-nightly` is sent as `host-nightly`.
 
-The key goes to `api_url` in the `Authorization` header and nowhere else. It is never printed, not even with `-vvvv`. Requests honour `HTTPS_PROXY` and `NO_PROXY`. Redirects are refused, so the key cannot follow one to another host.
+The key goes to `api_url` in the `Authorization` header and nowhere else. It is never printed, not even with `-vvvv`. An `api_url` with plain `http://` is refused unless it points at localhost, so the key never crosses a network in the clear. Requests honour `HTTPS_PROXY` and `NO_PROXY`. Redirects are refused, so the key cannot follow one to another host.
 
 ## Scheduled drift checks
 
