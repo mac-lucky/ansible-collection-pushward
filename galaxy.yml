@@ -1,0 +1,27 @@
+---
+namespace: maclucky
+name: pushward
+version: 1.0.0
+readme: README.md
+authors:
+  - PushWard <support@pushward.app>
+description: Callback plugin that shows an ansible-playbook run as a PushWard Live Activity on your phone and notifies you when hosts fail.
+license:
+  - MIT
+tags:
+  - notifications
+  - monitoring
+  - mobile
+  - callback
+  - pushward
+dependencies: {}
+repository: https://github.com/mac-lucky/ansible-collection-pushward
+documentation: https://github.com/mac-lucky/ansible-collection-pushward#readme
+homepage: https://pushward.app
+issues: https://github.com/mac-lucky/ansible-collection-pushward/issues
+build_ignore:
+  - .github
+  - .gitignore
+  - scripts
+  - tests/output
+  - "*.tar.gz"

@@ -1,0 +1,11 @@
+# ansible-galaxy collection build
+*.tar.gz
+
+# ansible-test results
+tests/output/
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+.DS_Store
