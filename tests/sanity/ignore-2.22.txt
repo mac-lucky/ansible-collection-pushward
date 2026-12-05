@@ -1,0 +1,1 @@
+plugins/callback/pushward.py validate-modules:missing-gplv3-license # the collection is MIT licensed, not GPL

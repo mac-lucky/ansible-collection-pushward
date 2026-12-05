@@ -1,0 +1,860 @@
+# Copyright (c) 2026 mac-lucky
+# MIT License (see LICENSE or https://opensource.org/license/mit)
+
+from __future__ import annotations
+
+import itertools
+import json
+import socket
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+import pytest
+
+from ansible import context
+from ansible.module_utils.common.collections import ImmutableDict
+
+from ansible_collections.maclucky.pushward.plugins.callback import pushward as pw
+
+KEY = 'hlk_unit_test_key_3f9a1c77d2'
+_ids = itertools.count(1)
+
+
+class FakeDisplay:
+    verbosity = 0
+
+    def __init__(self):
+        self.calls = []
+
+    def __getattr__(self, name):
+        def record(*args, **kwargs):
+            self.calls.append((name, args, kwargs))
+        return record
+
+    @property
+    def warnings(self):
+        return [args[0] for name, args, _kw in self.calls if name == 'warning']
+
+    def text(self):
+        return repr(self.calls)
+
+
+class FakeApi:
+    """Stands in for pw._Api: records requests and answers with canned statuses."""
+
+    host = 'api.test'
+
+    def __init__(self, statuses=None):
+        self.calls = []
+        self.statuses = statuses or {}
+        self.key = None
+
+    def redact(self, text):
+        text = str(text)
+        return text.replace(self.key, '<redacted>') if self.key else text
+
+    def send(self, method, path, body):
+        self.calls.append((method, path, json.loads(json.dumps(body))))
+        kind = self.kind(method, path, body)
+        answer = self.statuses.get(kind, 200)
+        if callable(answer):
+            answer = answer()
+        if isinstance(answer, BaseException):
+            raise answer
+        if isinstance(answer, tuple):
+            return answer
+        return answer, ''
+
+    @staticmethod
+    def kind(method, path, body):
+        if path == '/notifications':
+            return 'notify'
+        if method == 'POST':
+            return 'create'
+        return 'end' if body.get('state') == 'ended' else 'update'
+
+    def of(self, kind):
+        return [body for method, path, body in self.calls if self.kind(method, path, body) == kind]
+
+    def kinds(self):
+        return [self.kind(m, p, b) for m, p, b in self.calls]
+
+
+class FakeClock:
+    def __init__(self):
+        self.now = 1000.0
+
+    def __call__(self):
+        return self.now
+
+    def advance(self, seconds):
+        self.now += seconds
+
+
+class FakeTask:
+    def __init__(self, name, no_log=False):
+        self.name = name
+        self.no_log = no_log
+        self.action = 'debug'
+        self._uuid = f'task-{next(_ids)}'
+
+    def get_name(self):
+        return self.name
+
+
+class FakeInventory:
+    def __init__(self, hosts):
+        self.hosts = {h: object() for h in hosts}
+
+
+class FakeVariableManager:
+    def __init__(self, hosts):
+        self._inventory = FakeInventory(hosts)
+
+
+class FakePlay:
+    def __init__(self, name, tasks=(), hosts='all', inventory=()):
+        self.name = name
+        self.hosts = hosts
+        self.gather_facts = False
+        self.tasks = list(tasks)
+        self._uuid = f'play-{next(_ids)}'
+        self._vm = FakeVariableManager(inventory)
+
+    def compile(self):
+        return list(self.tasks)
+
+    def get_variable_manager(self):
+        return self._vm
+
+
+class FakePlaybook:
+    def __init__(self, path, plays):
+        self._file_name = path
+        self._plays = plays
+
+    def get_plays(self):
+        return list(self._plays)
+
+
+class FakeHost:
+    def __init__(self, name):
+        self.name = name
+
+    def get_name(self):
+        return self.name
+
+
+class FakeResult:
+    def __init__(self, host):
+        self.host = FakeHost(host)
+
+
+class FakeStats:
+    def __init__(self, **per_host):
+        self.processed = {}
+        for key in pw.COUNTERS:
+            setattr(self, key, {})
+        for host, counts in per_host.items():
+            self.processed[host] = 1
+            for key, value in counts.items():
+                getattr(self, key)[host] = value
+
+
+@pytest.fixture(autouse=True)
+def _quiet(monkeypatch):
+    monkeypatch.setattr(pw.atexit, 'register', lambda func: None)
+    monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False))
+
+
+def make_callback(monkeypatch, check=False, statuses=None, api=None, **options):
+    monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=check))
+    display = FakeDisplay()
+    cb = pw.CallbackModule(display=display)
+    settings = {
+        'api_key': KEY,
+        'api_url': 'https://api.test',
+        'activity': 'always',
+        'notify_on': ['failed'],
+        'name': None,
+        'slug': None,
+        'hide_hosts': False,
+        'update_interval': 10,
+        'timeout': 5,
+    }
+    settings.update(options)
+    cb._plugin_options = settings
+    fake = api if api is not None else FakeApi(statuses)
+
+    def factory(url, key, timeout):
+        if isinstance(fake, FakeApi):
+            fake.key = key
+            return fake
+        return pw._Api(url, key, timeout)
+
+    cb.api_class = factory
+    cb.start_threads = False
+    clock = FakeClock()
+    cb.clock = clock
+    return cb, fake, display, clock
+
+
+def pump(cb):
+    """Let the sender do everything it would do right now."""
+    for _i in range(50):
+        wait = cb._sender.step()
+        if wait is None or wait > 0:
+            return
+
+
+def two_play_book():
+    deploy = FakePlay('Deploy app', tasks=[FakeTask(f't{i}') for i in range(4)])
+    verify = FakePlay('Verify', tasks=[FakeTask('curl'), FakeTask('check')])
+    return FakePlaybook('/srv/playbooks/site.yml', [deploy, verify]), deploy, verify
+
+
+def run_ok(cb, play, hosts):
+    cb.v2_playbook_on_play_start(play)
+    for task in play.tasks:
+        cb.v2_playbook_on_task_start(task, False)
+        for host in hosts:
+            cb.v2_runner_on_ok(FakeResult(host))
+
+
+# payloads
+
+
+def test_start_creates_the_activity_then_sets_it_ongoing(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+
+    assert api.kinds() == ['create', 'update']
+    create = api.of('create')[0]
+    assert create['name'] == 'site'
+    assert create['slug'].startswith('ansible-site-') and pw.SLUG_RE.match(create['slug'])
+    assert create['ended_ttl'] == pw.ENDED_TTL and create['stale_ttl'] == pw.STALE_TTL
+    method, path, start = api.calls[1]
+    assert method == 'PATCH' and path == f"/activities/{create['slug']}"
+    assert start['state'] == 'ongoing'
+    content = start['content']
+    assert content['template'] == 'steps'
+    assert content['total_steps'] == 2
+    assert content['step_labels'] == ['Deploy app', 'Verify']
+    assert content['step_weights'] == [1, 1]
+    assert content['current_step'] == 1
+    assert content['progress'] == 0.0
+    assert content['icon'] == 'mdi:ansible'
+    assert display.warnings == []
+
+
+def test_update_follows_plays_and_task_progress(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+    for task in deploy.tasks[:3]:
+        cb.v2_playbook_on_task_start(task, False)
+        cb.v2_runner_on_ok(FakeResult('web1'))
+    clock.advance(10)
+    pump(cb)
+    content = api.of('update')[-1]['content']
+    assert content['current_step'] == 1
+    assert content['progress'] == 0.5  # two of four tasks done, the third running
+    assert content['state'] == 't2'
+    assert content['subtitle'] == '1 host'
+
+    cb.v2_playbook_on_play_start(verify)
+    cb.v2_playbook_on_task_start(verify.tasks[0], False)
+    clock.advance(10)
+    pump(cb)
+    content = api.of('update')[-1]['content']
+    assert content['current_step'] == 2
+    assert content['progress'] == 0.0
+    assert content['state'] == 'curl'
+
+
+def test_unknown_task_count_sends_no_bar(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    play = FakePlay('Dynamic', tasks=[FakeTask('a')])
+    monkeypatch.setattr(pw, '_count_tasks', lambda p: None)
+    cb.v2_playbook_on_start(FakePlaybook('dyn.yml', [play]))
+    cb.v2_playbook_on_play_start(play)
+    for _i in range(5):
+        cb.v2_playbook_on_task_start(FakeTask('x'), False)
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['progress'] == 0.0
+
+
+def test_end_is_green_when_every_host_succeeded(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1', 'web2'])
+    run_ok(cb, verify, ['web1', 'web2'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 6, 'changed': 2}, web2={'ok': 6}))
+
+    assert api.kinds() == ['create', 'update', 'end']
+    end = api.of('end')[0]
+    assert end['state'] == 'ended'
+    content = end['content']
+    assert content['accent_color'] == 'green'
+    assert content['current_step'] == 2 and content['progress'] == 1.0
+    assert content['state'] == 'ok=12 changed=2 unreachable=0 failed=0'
+    assert content['subtitle'] == '2 hosts'
+
+
+def test_end_is_red_and_names_failed_hosts(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_playbook_on_task_start(deploy.tasks[0], False)
+    cb.v2_runner_on_ok(FakeResult('web1'))
+    cb.v2_runner_on_failed(FakeResult('web2'))
+    cb.v2_runner_on_unreachable(FakeResult('db1'))
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 1}, web2={'failures': 1}, db1={'dark': 1}))
+
+    end = api.of('end')[0]['content']
+    assert end['accent_color'] == 'red'
+    assert end['current_step'] == 1
+    assert end['state'] == 'ok=1 changed=0 unreachable=1 failed=1'
+    assert end['subtitle'] == 'Failed: web2; Unreachable: db1'
+
+
+def test_failure_notification(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 3, 'changed': 1}, web2={'ok': 1, 'failures': 1}, db1={'dark': 1}))
+
+    assert api.kinds()[-1] == 'notify'
+    note = api.of('notify')[0]
+    assert note['title'] == 'site failed on 2 hosts'
+    assert note['body'].splitlines() == [
+        'Failed: web2',
+        'Unreachable: db1',
+        'Changed: web1',
+        'ok=4 changed=1 unreachable=1 failed=1 on 3 hosts',
+    ]
+    assert note['source'] == 'ansible'
+    assert note['thread_id'] == 'ansible-site'
+
+
+def test_ignored_errors_do_not_count_as_failed(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_runner_on_failed(FakeResult('web1'), ignore_errors=True)
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['subtitle'] == '1 host'
+
+
+# coalescing
+
+
+def test_a_burst_of_events_costs_at_most_a_couple_of_requests(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    play = FakePlay('Big', tasks=[FakeTask(f'task {i}') for i in range(100)])
+    cb.v2_playbook_on_start(FakePlaybook('big.yml', [play]))
+    cb.v2_playbook_on_play_start(play)
+    for task in play.tasks:
+        cb.v2_playbook_on_task_start(task, False)
+        for host in ('a', 'b', 'c'):
+            cb.v2_runner_on_ok(FakeResult(host))
+        clock.advance(0.01)
+        pump(cb)
+    assert len(api.calls) <= 2
+    assert api.kinds() == ['create', 'update']
+
+    clock.advance(10)
+    pump(cb)
+    assert api.kinds() == ['create', 'update', 'update']
+    assert api.of('update')[-1]['content']['state'] == 'task 99'
+
+
+def test_nothing_is_sent_while_the_card_stays_the_same(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_playbook_on_task_start(deploy.tasks[0], False)
+    pump(cb)
+    for _i in range(10):
+        clock.advance(30)
+        cb.v2_runner_on_ok(FakeResult('web1'))  # same host again: the card does not change
+        pump(cb)
+    assert api.kinds() == ['create', 'update', 'update']
+
+
+def test_update_interval_has_a_floor(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch, update_interval=1)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+    cb.v2_playbook_on_task_start(deploy.tasks[0], False)
+    clock.advance(2)
+    pump(cb)
+    assert api.kinds() == ['create', 'update']
+    clock.advance(pw.MIN_INTERVAL)
+    pump(cb)
+    assert api.kinds() == ['create', 'update', 'update']
+
+
+# what leaves the machine
+
+
+def test_no_log_task_name_is_never_sent(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    secret_task = FakeTask('set password to hunter2', no_log=True)
+    play = FakePlay('Secrets', tasks=[secret_task])
+    cb.v2_playbook_on_start(FakePlaybook('secrets.yml', [play]))
+    cb.v2_playbook_on_play_start(play)
+    cb.v2_playbook_on_task_start(secret_task, False)
+    cb.v2_runner_on_ok(FakeResult('web1'))
+    pump(cb)
+    clock.advance(10)
+    pump(cb)
+    cb.v2_playbook_on_handler_task_start(FakeTask('restart with hunter2', no_log='yes'))
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['state'] == 'Handler: Hidden task'
+    states = [body['content']['state'] for body in api.of('update')]
+    assert 'Hidden task' in states
+    assert 'hunter2' not in json.dumps(api.calls)
+
+
+def test_hide_hosts_keeps_every_host_name_local(monkeypatch):
+    hosts = ['web1', 'web2.example.com', 'db-1']
+    cb, api, display, clock = make_callback(monkeypatch, hide_hosts=True, notify_on=['always'])
+    unnamed = FakePlay('', tasks=[FakeTask('Restart nginx on web1'), FakeTask('ping db-1.')],
+                       hosts='web2.example.com', inventory=hosts)
+    named = FakePlay('Patch web1 and web2.example.com', tasks=[FakeTask('check')], inventory=hosts)
+    cb.v2_playbook_on_start(FakePlaybook('fleet.yml', [unnamed, named]))
+    cb.v2_playbook_on_play_start(unnamed)
+    pump(cb)
+    for task in unnamed.tasks:
+        cb.v2_playbook_on_task_start(task, False)
+        cb.v2_runner_on_ok(FakeResult('web1'))
+        cb.v2_runner_on_failed(FakeResult('web2.example.com'))
+        cb.v2_runner_on_unreachable(FakeResult('db-1'))
+        clock.advance(10)
+        pump(cb)
+    cb.v2_playbook_on_play_start(named)
+    clock.advance(10)
+    pump(cb)
+    cb.v2_playbook_on_stats(FakeStats(**{
+        'web1': {'ok': 2, 'changed': 1}, 'web2.example.com': {'failures': 1}, 'db-1': {'dark': 1},
+    }))
+
+    sent = json.dumps(api.calls)
+    for host in hosts:
+        assert host not in sent
+    labels = api.of('update')[-1]['content']['step_labels']
+    assert labels == ['Play 1', 'Patch [host] and [host]']
+    assert api.of('update')[1]['content']['state'] == 'Restart nginx on [host]'
+    end = api.of('end')[0]['content']
+    assert end['subtitle'] == '1 host failed, 1 unreachable'
+    note = api.of('notify')[0]
+    assert note['title'] == 'fleet failed on 2 hosts'
+    assert note['body'].splitlines()[0] == '1 host failed, 1 unreachable, 1 changed'
+    assert display.warnings == []
+
+
+def test_api_key_is_never_displayed(monkeypatch):
+    def boom():
+        raise RuntimeError(f'cannot send with {KEY}')
+
+    for statuses in ({'create': 401}, {'update': 429}, {'create': (0, f'refused {KEY}')}, {'create': boom},
+                     {'notify': (500, f'echo {KEY}')}):
+        cb, _api, display, _clock = make_callback(monkeypatch, statuses=statuses, notify_on=['always'])
+        book, deploy, _verify = two_play_book()
+        cb.v2_playbook_on_start(book)
+        run_ok(cb, deploy, ['web1'])
+        pump(cb)
+        cb.v2_playbook_on_stats(FakeStats(web1={'ok': 4}))
+        assert KEY not in display.text()
+        assert len(display.warnings) == 1
+
+
+def test_internal_error_disables_the_callback_with_one_warning(monkeypatch):
+    cb, _api, display, _clock = make_callback(monkeypatch)
+
+    class Exploding(FakePlaybook):
+        def get_plays(self):
+            raise ValueError(f'cannot read {KEY}')
+
+    cb.v2_playbook_on_start(FakePlaybook('a.yml', []))
+
+    class BadPlay:
+        @property
+        def name(self):
+            raise ValueError(f'bad play {KEY}')
+
+    cb.v2_playbook_on_play_start(BadPlay())
+    cb.v2_playbook_on_task_start(FakeTask('x'), False)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 1}))
+    assert len(display.warnings) == 1
+    assert 'internal error' in display.warnings[0]
+    assert KEY not in display.text()
+    cb2, _api2, display2, _clock2 = make_callback(monkeypatch)
+    cb2.v2_playbook_on_start(Exploding('b.yml', []))  # get_plays failing is not fatal
+    assert display2.warnings == []
+
+
+# HTTP failures against a real server
+
+
+class Recorder:
+    def __init__(self, statuses):
+        self.statuses = statuses
+        self.requests = []
+
+
+def serve(statuses):
+    recorder = Recorder(statuses)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def _answer(self):
+            body = self.rfile.read(int(self.headers.get('Content-Length') or 0))
+            payload = json.loads(body or b'{}')
+            recorder.requests.append((self.command, self.path, payload, dict(self.headers)))
+            kind = FakeApi.kind(self.command, self.path, payload)
+            status = recorder.statuses.get(kind, 201 if self.command == 'POST' else 200)
+            data = b'{}'
+            if status >= 400:
+                data = json.dumps({'detail': f'refused {kind}', 'status': status}).encode()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_POST = _answer
+        do_PATCH = _answer
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return server, recorder
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize('case', ['401', '429', 'timeout', 'refused'])
+def test_http_failures_never_raise_and_warn_once(monkeypatch, case):
+    server = recorder = blackhole = None
+    if case in ('401', '429'):
+        statuses = {'create': 401} if case == '401' else {'update': 429}
+        server, recorder = serve(statuses)
+        url = f'http://127.0.0.1:{server.server_address[1]}'
+    elif case == 'timeout':
+        blackhole = socket.socket()
+        blackhole.bind(('127.0.0.1', 0))
+        blackhole.listen(8)
+        url = f'http://127.0.0.1:{blackhole.getsockname()[1]}'
+    else:
+        url = f'http://127.0.0.1:{free_port()}'
+    try:
+        cb, _api, display, clock = make_callback(monkeypatch, api=object(), api_url=url, timeout=1,
+                                                 notify_on=['always'])
+        book, deploy, verify = two_play_book()
+        cb.v2_playbook_on_start(book)
+        run_ok(cb, deploy, ['web1'])
+        pump(cb)
+        clock.advance(10)
+        run_ok(cb, verify, ['web1'])
+        pump(cb)
+        cb.v2_playbook_on_stats(FakeStats(web1={'ok': 6}))
+        assert len(display.warnings) == 1, display.warnings
+        assert KEY not in display.text()
+        if case == '401':
+            assert [r[0] for r in recorder.requests] == ['POST']  # nothing after the refused key
+            assert 'refused' in display.warnings[0]
+        if case == '429':
+            kinds = [FakeApi.kind(m, p, b) for m, p, b, _h in recorder.requests]
+            assert kinds == ['create', 'update', 'end', 'notify']  # no updates after the 429, end still once
+            assert 'HTTP 429' in display.warnings[0]
+            assert recorder.requests[0][3]['Authorization'] == f'Bearer {KEY}'
+    finally:
+        if server is not None:
+            server.shutdown()
+            server.server_close()
+        if blackhole is not None:
+            blackhole.close()
+
+
+def test_real_client_refuses_redirects(monkeypatch):
+    class Redirect(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            self.send_response(307)
+            self.send_header('Location', 'http://example.invalid/steal')
+            self.send_header('Content-Length', '0')
+            self.end_headers()
+
+    server = ThreadingHTTPServer(('127.0.0.1', 0), Redirect)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        api = pw._Api(f'http://127.0.0.1:{server.server_address[1]}', KEY, 2)
+        status, _detail = api.send('POST', '/activities', {'slug': 'x'})
+        assert status == 307
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# notify_on and activity rules
+
+
+def summary(**per_host):
+    return pw._Summary.from_stats(FakeStats(**per_host))
+
+
+@pytest.mark.parametrize('notify_on, check, hosts, title', [
+    (['failed'], False, {'a': {'ok': 1}}, None),
+    (['failed'], False, {'a': {'failures': 1}, 'b': {'dark': 1}}, 'site failed on 2 hosts'),
+    (['failed'], False, {'a': {'failures': 1}}, 'site failed on 1 host'),
+    (['changed'], False, {'a': {'failures': 1}}, None),
+    (['changed'], False, {'a': {'changed': 2}, 'b': {'ok': 1}}, 'site changed 1 host'),
+    (['changed'], True, {'a': {'changed': 2}, 'b': {'changed': 1}, 'c': {'changed': 1}}, 'site: 3 hosts would change'),
+    (['changed', 'failed'], True, {'a': {'ok': 1}}, None),
+    (['changed', 'failed'], True, {'a': {'failures': 1}, 'b': {'changed': 1}}, 'site failed on 1 host'),
+    (['always'], False, {'a': {'ok': 1}}, 'site finished'),
+    (['always'], True, {'a': {'changed': 1}}, 'site: 1 host would change'),
+    (['always', 'never'], False, {'a': {'failures': 1}}, None),
+    (['never'], False, {'a': {'failures': 1}}, None),
+])
+def test_notify_on_rules(notify_on, check, hosts, title):
+    note = pw.build_notification('site', 'ansible-site', check, notify_on, summary(**hosts), False)
+    if title is None:
+        assert note is None
+    else:
+        assert note['title'] == title
+
+
+def test_check_mode_drift_body():
+    note = pw.build_notification('nightly', 'ansible-nightly', True, ['changed'],
+                                 summary(web1={'ok': 3, 'changed': 1}, web2={'ok': 4}), False)
+    assert note['title'] == 'nightly: 1 host would change'
+    assert note['body'].splitlines() == ['Would change: web1', 'ok=7 changed=1 unreachable=0 failed=0 on 2 hosts', 'Check mode']
+
+
+def test_activity_apply_skips_check_mode_but_still_notifies_drift(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch, check=True, activity='apply', notify_on=['changed', 'failed'])
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1', 'web2'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 4, 'changed': 1}, web2={'ok': 4, 'changed': 2}))
+    assert api.kinds() == ['notify']
+    assert api.of('notify')[0]['title'] == 'site: 2 hosts would change'
+    assert display.warnings == []
+
+
+def test_activity_apply_still_shows_the_card_when_applying(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch, check=False, activity='apply')
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 4}))
+    assert api.kinds() == ['create', 'update', 'end']
+
+
+def test_activity_always_in_check_mode_says_so(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch, check=True)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 4, 'changed': 1}))
+    assert api.of('update')[0]['content']['subtitle'].startswith('Check mode')
+    assert api.of('end')[0]['content']['subtitle'] == 'Check mode, 1 host would change'
+
+
+def test_activity_never_and_notify_never_send_nothing(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch, activity='never', notify_on=['never'])
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+    assert api.calls == []
+
+
+def test_without_an_api_key_nothing_is_sent_and_it_warns_once(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch, api_key=None)
+    for _i in range(2):
+        book, deploy, _verify = two_play_book()
+        cb.v2_playbook_on_start(book)
+        run_ok(cb, deploy, ['web1'])
+        cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+    assert api.calls == []
+    assert len(display.warnings) == 1
+    assert 'PUSHWARD_API_TOKEN' in display.warnings[0]
+
+
+def test_invalid_slug_falls_back_to_a_generated_one(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch, slug='no spaces/please')
+    book, _deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    pump(cb)
+    assert api.of('create')[0]['slug'].startswith('ansible-site-')
+    assert len(display.warnings) == 1
+
+
+def test_fixed_slug_and_name(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch, slug='nightly_drift', name='Nightly drift')
+    book, _deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    pump(cb)
+    assert api.of('create')[0] == {'slug': 'nightly_drift', 'name': 'Nightly drift', 'ended_ttl': pw.ENDED_TTL,
+                                   'stale_ttl': pw.STALE_TTL}
+    assert api.calls[1][1] == '/activities/nightly_drift'
+
+
+# plays, batches and counting
+
+
+def test_serial_batches_stay_on_their_play(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    for _batch in range(3):
+        cb.v2_playbook_on_play_start(deploy)
+        cb.v2_playbook_on_task_start(deploy.tasks[1], False)
+        clock.advance(10)
+        pump(cb)
+    assert {body['content']['current_step'] for body in api.of('update')} == {1}
+
+
+def test_more_plays_than_steps(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    plays = [FakePlay(f'p{i}') for i in range(100)]
+    cb.v2_playbook_on_start(FakePlaybook('many.yml', plays))
+    cb.v2_playbook_on_play_start(plays[99])
+    pump(cb)
+    content = api.of('update')[0]['content']
+    assert content['total_steps'] == 64 and content['current_step'] == 64
+    assert 'step_labels' not in content and len(content['step_weights']) == 64
+
+
+def test_long_names_are_cut_to_fit():
+    run = pw._Run(['k'], ['x' * 80], False, False)
+    run.play_started('k', 'y' * 80, None)
+    run.task_started('t', 'line one\nline two ' + 'z' * 300)
+    _version, card = run.snapshot()
+    assert len(card['step_labels'][0]) == pw.LABEL_MAX and card['step_labels'][0].endswith('...')
+    assert len(card['state']) == pw.STATE_MAX and '\n' not in card['state']
+
+
+def test_task_count_from_a_real_play(monkeypatch):
+    from ansible.inventory.manager import InventoryManager
+    from ansible.parsing.dataloader import DataLoader
+    from ansible.playbook.play import Play
+    from ansible.vars.manager import VariableManager
+
+    loader = DataLoader()
+    inventory = InventoryManager(loader=loader, sources='localhost,')
+    manager = VariableManager(loader=loader, inventory=inventory)
+
+    def load(tasks, gather=False):
+        data = {'hosts': 'localhost', 'gather_facts': gather, 'tasks': tasks}
+        return Play.load(data, variable_manager=manager, loader=loader)
+
+    debug = {'debug': {'msg': 'hi'}}
+    block = {'block': [debug, debug], 'rescue': [debug], 'always': [debug]}
+    assert pw._count_tasks(load([debug, block])) == 4
+    assert pw._count_tasks(load([debug], gather=True)) == 2
+    assert pw._count_tasks(load([debug, {'include_tasks': 'other.yml'}])) is None
+    assert pw._inventory_hosts(load([debug])) == ['localhost']
+    monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False, tags=['web']))
+    assert pw._count_tasks(load([debug])) is None
+
+
+def test_stats_of_a_second_playbook_only_count_that_playbook():
+    first = FakeStats(web1={'ok': 2, 'failures': 1})
+    before = pw._Summary.counters(first)
+    second = FakeStats(web1={'ok': 5, 'failures': 1}, web2={'ok': 1})
+    result = pw._Summary.from_stats(second, before)
+    assert result.failed == []
+    assert result.totals['ok'] == 4
+    assert result.hosts == ['web1', 'web2']
+
+
+def test_interrupted_run_ends_the_card(monkeypatch):
+    cb, api, _display, _clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    pump(cb)
+    cb._on_exit()
+    end = api.of('end')[0]['content']
+    assert end['state'] == 'Interrupted' and end['accent_color'] == 'orange'
+    assert api.of('notify') == []
+
+
+def test_background_thread_sends_and_flushes(monkeypatch):
+    server, recorder = serve({})
+    try:
+        cb, _api, display, _clock = make_callback(monkeypatch, api=object(),
+                                                  api_url=f'http://127.0.0.1:{server.server_address[1]}')
+        cb.start_threads = True
+        cb.clock = pw.time.monotonic
+        book, deploy, _verify = two_play_book()
+        cb.v2_playbook_on_start(book)
+        run_ok(cb, deploy, ['web1'])
+        cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+        kinds = [FakeApi.kind(m, p, b) for m, p, b, _h in recorder.requests]
+        assert kinds[0] == 'create' and kinds[-2:] == ['end', 'notify']
+        assert display.warnings == []
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# options as Ansible loads them
+
+
+def test_options_come_from_env(monkeypatch):
+    from ansible.plugins.loader import callback_loader
+
+    monkeypatch.setenv('PUSHWARD_API_TOKEN', KEY)
+    monkeypatch.setenv('PUSHWARD_ANSIBLE_NOTIFY_ON', 'changed,failed')
+    monkeypatch.setenv('PUSHWARD_ANSIBLE_ACTIVITY', 'apply')
+    cb = callback_loader.get('maclucky.pushward.pushward')
+    cb.set_options()
+    assert cb.get_option('api_key') == KEY
+    assert cb.get_option('notify_on') == ['changed', 'failed']
+    assert cb.get_option('activity') == 'apply'
+    assert cb.get_option('api_url') == 'https://api.pushward.app'
+    assert cb.get_option('update_interval') == 10
+
+
+def test_invalid_option_value_does_not_raise(monkeypatch):
+    from ansible.plugins.loader import callback_loader
+
+    monkeypatch.setenv('PUSHWARD_API_TOKEN', KEY)
+    monkeypatch.setenv('PUSHWARD_ANSIBLE_ACTIVITY', 'sometimes')
+    display = FakeDisplay()
+    cb = callback_loader.get('maclucky.pushward.pushward')
+    cb._display = display
+    cb.set_options()
+    cb.start_threads = False
+    cb.v2_playbook_on_start(FakePlaybook('x.yml', []))
+    assert len(display.warnings) == 1
+    assert 'settings are invalid' in display.warnings[0]
+    assert KEY not in display.text()

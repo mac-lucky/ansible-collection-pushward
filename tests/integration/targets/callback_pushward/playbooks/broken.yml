@@ -1,0 +1,16 @@
+---
+- name: Break things
+  hosts: bad
+  gather_facts: false
+  tasks:
+    - name: Reach every host
+      ansible.builtin.ping:
+
+    - name: Fail on purpose
+      ansible.builtin.fail:
+        msg: "{{ marker }}"
+      when: inventory_hostname == 'broken'
+
+    - name: Carry on
+      ansible.builtin.debug:
+        msg: still here

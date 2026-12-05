@@ -1,0 +1,47 @@
+---
+- name: Prepare
+  hosts: good
+  gather_facts: false
+  strategy: free
+  tasks:
+    - name: Say hello
+      ansible.builtin.debug:
+        msg: "{{ marker }}"
+
+    - name: Import shared tasks
+      ansible.builtin.import_tasks: tasks/shared.yml
+
+- name: Configure
+  hosts: good
+  gather_facts: false
+  serial: 1
+  tasks:
+    - name: Change something
+      ansible.builtin.command: "true"
+      changed_when: true
+      notify: Restart nothing
+
+    - name: "Handle {{ marker }} quietly"
+      ansible.builtin.debug:
+        msg: "{{ marker }}"
+      no_log: true
+
+    - name: Include shared tasks
+      ansible.builtin.include_tasks: tasks/shared.yml
+
+  handlers:
+    - name: Restart nothing
+      ansible.builtin.debug:
+        msg: restarted
+
+- name: Settle
+  hosts: good
+  gather_facts: false
+  tasks:
+    - name: Wait long enough for a periodic update
+      ansible.builtin.pause:
+        seconds: 6
+
+    - name: Done
+      ansible.builtin.debug:
+        msg: done
