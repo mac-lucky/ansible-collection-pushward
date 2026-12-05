@@ -1,0 +1,48 @@
+---
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  ANSIBLE_CORE: ansible-core==2.22.*
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Tag matches galaxy.yml
+        run: |
+          version=$(sed -n 's/^version: *//p' galaxy.yml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match version $version in galaxy.yml" >&2
+            exit 1
+          fi
+      - run: bash scripts/test.sh all
+
+  publish:
+    needs: test
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+      - name: Build
+        run: uvx --from "$ANSIBLE_CORE" ansible-galaxy collection build --output-path dist
+      - name: Publish to Galaxy
+        # The token reaches ansible-galaxy through its server config, not the command line.
+        env:
+          ANSIBLE_GALAXY_SERVER_LIST: release
+          ANSIBLE_GALAXY_SERVER_RELEASE_URL: https://galaxy.ansible.com/
+          ANSIBLE_GALAXY_SERVER_RELEASE_TOKEN: ${{ secrets.GALAXY_API_KEY }}
+        run: uvx --from "$ANSIBLE_CORE" ansible-galaxy collection publish dist/maclucky-pushward-*.tar.gz
