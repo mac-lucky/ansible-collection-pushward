@@ -117,15 +117,31 @@ options:
         key: hide_hosts
   update_interval:
     description:
-      - Seconds between two Live Activity updates. Values under 5 count as 5.
+      - Shortest gap, in seconds, between two Live Activity updates. Values under 5 count as 5, values
+        over 3600 as 3600.
+      - The gap grows as the run goes on, to 2, 4, 10 and then 20 times this value, and stops growing at
+        10 minutes unless this value is longer. With the default that is 30 seconds, then 1, 2 and
+        5 minutes, then every 10 minutes.
       - An update goes out only when the card would show something new, so a quiet stretch costs nothing.
     type: int
-    default: 10
+    default: 30
     env:
       - name: PUSHWARD_ANSIBLE_UPDATE_INTERVAL
     ini:
       - section: callback_pushward
         key: update_interval
+  max_updates:
+    description:
+      - Most Live Activity requests one run sends, counting the one that creates the activity, the
+        start, every update and the end. One is always kept for the end. Values under 3 count as 3.
+      - Each of them counts against the account's monthly Live Activity quota.
+    type: int
+    default: 12
+    env:
+      - name: PUSHWARD_MAX_UPDATES
+    ini:
+      - section: callback_pushward
+        key: max_updates
   timeout:
     description: Seconds a single request to the API may take.
     type: float
@@ -136,11 +152,14 @@ options:
       - section: callback_pushward
         key: timeout
 notes:
-  - Every Live Activity update counts against the PushWard account's monthly quota. A run costs about
-    one update per O(update_interval) while the card changes, plus the start and the end.
-  - A task that runs for over an hour without the card changing resends the card once an hour, so the
-    server does not end the activity as abandoned.
-  - After an HTTP 429 the run sends no more updates, but it still tries to end the card once.
+  - Every Live Activity request counts against the PushWard account's monthly quota, the one that
+    creates the activity too. The free tier has 250 a month. A run sends at most O(max_updates),
+    12 by default.
+  - A card that has not changed for an hour is resent while O(max_updates) leaves room, so the server
+    does not end the activity as abandoned, which it does after 4 hours without an update.
+  - After an HTTP 429 the run sends no more updates, and at the end it deletes the activity instead of
+    ending it, so the card does not stay on the phone as a running playbook. A delete does not count
+    against the quota. The notification, which has a quota of its own, still goes out.
 seealso:
   - name: PushWard
     description: Live Activities, widgets and notifications for your own services.
@@ -175,6 +194,7 @@ USER_AGENT = f'maclucky.pushward/{COLLECTION_VERSION} ansible-core/{ANSIBLE_CORE
 DEFAULT_API_URL = 'https://api.pushward.app'
 
 MIN_INTERVAL = 5
+DEFAULT_INTERVAL = 30
 MAX_STEPS = 64          # server cap on total_steps
 LABEL_MAX = 32          # server cap on one step label
 STATE_MAX = 120         # one line on the card; the server allows 256
@@ -185,6 +205,11 @@ HOST_LIST_MAX = 1000    # characters of host names in a notification body
 ENDED_TTL = 3600        # the server deletes the ended activity an hour later
 STALE_TTL = 14400       # and ends one nobody updated for 4 hours (a killed run)
 KEEPALIVE = 3600        # a task running that long without a new card resends it, so STALE_TTL never hits a live run
+MAX_INTERVAL = KEEPALIVE
+SPACING = (1, 2, 4, 10, 20)  # gap after the start, after the next update, ...: in update intervals
+MAX_GAP = 600           # where the gap stops growing, unless update_interval is longer
+DEFAULT_MAX_UPDATES = 12
+MIN_UPDATES = 3         # the create, the start and the end
 CREATE_TRIES = 3
 RECHECK = 1.0           # how soon an unchanged card is looked at again once an update is due
 ICON = 'mdi:ansible'
@@ -771,10 +796,11 @@ class _Api:
             return 0, exc.__class__.__name__
 
     def _send(self, method, path, body):
-        data = json.dumps(body, separators=(',', ':')).encode('utf-8')
+        data = None if body is None else json.dumps(body, separators=(',', ':')).encode('utf-8')
         request = urllib.request.Request(self._base + path, data=data, method=method)
         request.add_header('Authorization', 'Bearer ' + self._key)
-        request.add_header('Content-Type', 'application/merge-patch+json' if method == 'PATCH' else 'application/json')
+        if data is not None:
+            request.add_header('Content-Type', 'application/merge-patch+json' if method == 'PATCH' else 'application/json')
         request.add_header('Accept', 'application/json')
         request.add_header('User-Agent', USER_AGENT)
         try:
@@ -808,27 +834,37 @@ class _Api:
 class _Sender:
     """Talks to the API from one background thread so the playbook never waits on the network.
 
-    The card is read through card(), which returns (version, content). At most one update goes
-    out per interval, and only when the version moved and the content differs from the last one
-    sent, so intermediate states are dropped instead of queued; an unchanged card is resent once
-    per KEEPALIVE so a long task does not look like a dead run to the server. finish() hands over
-    the end card and the notification, which are always kept. The notification goes first: when
-    the API is slow, the bounded wait at the end cuts the card's end rather than the alert.
+    The card is read through card(), which returns (version, content). An update goes out only
+    when the version moved and the content differs from the last one sent, so intermediate states
+    are dropped instead of queued, and the gap between two updates grows as the run goes on
+    (SPACING). An unchanged card is resent once per KEEPALIVE so a long task does not look like a
+    dead run to the server. Every Live Activity request counts against the budget (max_updates),
+    and one is always kept for the end. finish() hands over the end card and the notification,
+    which are always kept. The notification goes first: when the API is slow, the bounded wait at
+    the end cuts the card's end rather than the alert.
+
+    Only the start says state ongoing. On an activity the user swiped away (preempted on the
+    server) that would start the card again, so later updates leave the state out and the server
+    refuses them instead. After a 429 the end would be refused too, so it goes out as a DELETE,
+    which the quota does not count, and the card does not stay up as a running playbook.
     """
 
-    def __init__(self, api, card, interval, create_body=None, clock=time.monotonic):
+    def __init__(self, api, card, interval, create_body=None, budget=DEFAULT_MAX_UPDATES, clock=time.monotonic):
         self._api = api
         self._card = card
         self._interval = interval
+        self._budget = max(MIN_UPDATES, budget)
         self._clock = clock
         self._cond = threading.Condition()
         self._create_body = create_body
         self._path = f"/activities/{urllib.parse.quote(create_body['slug'])}" if create_body else None
         self._activity = 'pending' if create_body else 'off'   # pending, live, dead, off
+        self._calls = 0
         self._create_tries = 0
         self._next_create = 0.0
         self._updates = 0
         self._updates_stopped = False
+        self._quota_refused = False
         self._next_update = 0.0
         self._last_update = 0.0
         self._sent_version = None
@@ -836,6 +872,7 @@ class _Sender:
         self._finishing = False
         self._end_card = None
         self._end_sent = False
+        self._delete_sent = False
         self._notification = None
         self._notify_sent = False
         self._disabled = False
@@ -919,6 +956,19 @@ class _Sender:
             self._result(kind, status, detail, self._clock(), sent)
         return 0.0
 
+    def _room(self, calls):
+        return self._calls + calls <= self._budget
+
+    def _gap(self):
+        """Seconds from the last update to the next one: longer the more updates went out."""
+        step = SPACING[min(max(self._updates - 1, 0), len(SPACING) - 1)]
+        return min(self._interval * step, max(self._interval, MAX_GAP))
+
+    def _call(self, kind, method, body, sent=None):
+        if kind != 'delete':
+            self._calls += 1
+        return (kind, method, self._path if kind != 'create' else '/activities', body, sent)
+
     def _next(self, now):
         if self._disabled:
             return None
@@ -926,29 +976,43 @@ class _Sender:
             self._notify_sent = True
             return ('notify', 'POST', '/notifications', self._notification, None)
         if self._activity == 'pending':
-            if self._create_tries == 0 or (not self._finishing and self._create_tries < CREATE_TRIES and now >= self._next_create):
+            due = self._create_tries == 0 or (not self._finishing and self._create_tries < CREATE_TRIES and now >= self._next_create)
+            # A create is worth its call only with room left for the start and the end.
+            if due and self._room(3):
                 self._create_tries += 1
-                return ('create', 'POST', '/activities', self._create_body, None)
-            if self._finishing or self._create_tries >= CREATE_TRIES:
+                return self._call('create', 'POST', self._create_body)
+            if self._finishing or self._create_tries >= CREATE_TRIES or not self._room(3):
                 self._activity = 'dead'
             else:
                 return max(0.0, self._next_create - now)
         if self._activity == 'live':
-            if not self._updates_stopped:
-                # The first update is sent even when finishing: a new activity starts out ended
-                # on the server, and only an ongoing update puts the card on the phone.
-                if self._updates == 0 or (not self._finishing and now >= self._next_update):
+            if self._updates == 0 and not self._updates_stopped:
+                # The start is sent even when finishing: a new activity starts out ended on the
+                # server, and only an ongoing update puts the card on the phone.
+                version, card = self._card()
+                return self._call('update', 'PATCH', {'state': 'ongoing', 'content': card}, (version, card))
+            if not self._updates_stopped and not self._finishing:
+                if now >= self._next_update:
                     version, card = self._card()
                     changed = version != self._sent_version and card != self._sent_card
-                    if self._updates == 0 or changed or now - self._last_update >= KEEPALIVE:
-                        return ('update', 'PATCH', self._path, {'state': 'ongoing', 'content': card}, (version, card))
-                    self._sent_version = version
-                    self._next_update = now + min(RECHECK, self._interval)
-                if not self._finishing:
+                    if changed or now - self._last_update >= KEEPALIVE:
+                        if self._room(2):  # this one and the end
+                            return self._call('update', 'PATCH', {'content': card}, (version, card))
+                        self._updates_stopped = True
+                        self._messages.append((3, f'PushWard: {self._calls} of {self._budget} Live Activity '
+                                                  'requests (max_updates) used, the card waits for the end of the run'))
+                    else:
+                        self._sent_version = version
+                        self._next_update = now + min(RECHECK, self._gap())
+                if not self._updates_stopped:
                     return max(0.0, self._next_update - now)
-            if self._finishing and not self._end_sent and self._end_card is not None:
+            if self._finishing and self._end_card is not None and not self._end_sent:
                 self._end_sent = True
-                return ('end', 'PATCH', self._path, {'state': 'ended', 'content': self._end_card}, None)
+                if not self._quota_refused:
+                    return self._call('end', 'PATCH', {'state': 'ended', 'content': self._end_card})
+            if self._finishing and self._quota_refused and self._end_sent and not self._delete_sent:
+                self._delete_sent = True
+                return self._call('delete', 'DELETE', None)
         if not self._finishing:
             return 3600.0
         return None
@@ -985,22 +1049,31 @@ class _Sender:
                 self._warn(f'PushWard: no Live Activity for this run ({why})')
         elif kind == 'update':
             self._updates += 1
-            self._next_update = now + self._interval
+            self._next_update = now + self._gap()
             self._last_update = now
             if ok:
                 self._sent_version, self._sent_card = sent
             elif status == 429:
                 self._updates_stopped = True
-                self._warn(f'PushWard: Live Activity updates stopped for this run ({why})')
+                self._quota_refused = True
+                self._warn(f'PushWard: Live Activity updates stopped for this run ({why}); the card is removed at the end')
             elif status in (403, 404):
                 self._activity = 'dead'
                 self._warn(f'PushWard: Live Activity updates stopped for this run ({why})')
+            elif status == 422 and 'preempted' in str(detail).lower():
+                # Swiped away on the phone, or evicted for another activity: leave it be.
+                self._updates_stopped = True
+                self._messages.append((3, 'PushWard: the Live Activity was swiped away or made room for another one, '
+                                          'no more updates for this run'))
             elif 400 <= status < 500:
                 self._updates_stopped = True
                 self._warn(f'PushWard: Live Activity updates stopped for this run ({why})')
             else:
                 self._warn(f'PushWard: a Live Activity update failed ({why})')
-        elif kind == 'end' and not ok:
+        elif kind == 'end' and status == 429:
+            self._quota_refused = True
+            self._warn(f'PushWard: could not end the Live Activity ({why}), removing it instead')
+        elif kind in ('end', 'delete') and not ok:
             self._warn(f'PushWard: could not end the Live Activity ({why})')
         elif kind == 'notify' and not ok:
             self._warn(f'PushWard: the notification was not sent ({why})')
@@ -1121,9 +1194,13 @@ class CallbackModule(CallbackBase):
         activity = self._option('activity', 'always')
         notify_on = set(self._option('notify_on', ['failed']))
         try:
-            interval = max(MIN_INTERVAL, int(self._option('update_interval', 10)))
+            interval = min(MAX_INTERVAL, max(MIN_INTERVAL, int(self._option('update_interval', DEFAULT_INTERVAL))))
         except (TypeError, ValueError):
-            interval = 10
+            interval = DEFAULT_INTERVAL
+        try:
+            budget = max(MIN_UPDATES, int(self._option('max_updates', DEFAULT_MAX_UPDATES)))
+        except (TypeError, ValueError):
+            budget = DEFAULT_MAX_UPDATES
         try:
             timeout = min(60.0, max(1.0, float(self._option('timeout', 5))))
         except (TypeError, ValueError):
@@ -1137,6 +1214,7 @@ class CallbackModule(CallbackBase):
             'slug': self._option('slug'),
             'hide_hosts': bool(self._option('hide_hosts', False)),
             'interval': interval,
+            'max_updates': budget,
             'timeout': timeout,
         }
 
@@ -1228,7 +1306,8 @@ class CallbackModule(CallbackBase):
         if activity:
             create = {'slug': str(slug), 'name': name, 'ended_ttl': ENDED_TTL, 'stale_ttl': STALE_TTL}
         api = self.api_class(settings['url'], settings['key'], settings['timeout'])
-        self._sender = _Sender(api, self._run.snapshot, settings['interval'], create, clock=self.clock)
+        self._sender = _Sender(api, self._run.snapshot, settings['interval'], create, settings['max_updates'],
+                               clock=self.clock)
         if self.start_threads:
             self._sender.start()
         self._display.vvv(f"PushWard: reporting to {api.host}, activity {create['slug'] if create else 'off'}")

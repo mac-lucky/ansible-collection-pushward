@@ -34,7 +34,7 @@
 
     - name: Wait long enough for a periodic update
       ansible.builtin.pause:
-        seconds: 6
+        seconds: 12
 
 - name: Report
   hosts: "{{ next_group }}"

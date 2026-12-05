@@ -51,7 +51,8 @@ Each option can be set with an environment variable, or in `ansible.cfg` under `
 | `name` | `PUSHWARD_ANSIBLE_NAME` | playbook file name | shown on the card and in the notification |
 | `slug` | `PUSHWARD_ANSIBLE_SLUG` | new for every run | set it to reuse one activity across runs |
 | `hide_hosts` | `PUSHWARD_ANSIBLE_HIDE_HOSTS` | `false` | counts only, no host names |
-| `update_interval` | `PUSHWARD_ANSIBLE_UPDATE_INTERVAL` | `10` | seconds between card updates, at least 5 |
+| `update_interval` | `PUSHWARD_ANSIBLE_UPDATE_INTERVAL` | `30` | shortest gap between card updates in seconds, 5 to 3600 |
+| `max_updates` | `PUSHWARD_MAX_UPDATES` | `12` | Live Activity requests one run may send, at least 3 |
 | `timeout` | `PUSHWARD_ANSIBLE_TIMEOUT` | `5` | seconds per request |
 
 `ansible-doc -t callback maclucky.pushward.pushward` has the long version.
@@ -82,9 +83,11 @@ The `--check` run then sends no Live Activity, and a notification such as "site:
 
 ## Quota
 
-Live Activity updates count against your PushWard account's monthly quota, and a daily run can use up a small plan. An update goes out at most once per `update_interval`, and only when the card would show something new. So a ten minute playbook with the defaults costs at most about 60 updates, plus the start and the end. A task that runs for more than an hour without the card changing costs one update an hour, which keeps PushWard from ending the activity as abandoned after four quiet hours. A higher `update_interval`, or `activity = apply` for check runs, keeps that down. Notifications have their own quota.
+Every Live Activity request counts against your PushWard account's monthly quota, the one that creates the activity included. The free tier has 250 a month. One run sends at most `max_updates` of them, 12 by default: the create, the start, the updates in between and the end, which always has one kept for it.
 
-When the API answers 429 (quota used up, or too many requests), the run sends no more updates and prints one warning. It still tries to end the card once.
+An update goes out only when the card would show something new, and the gap between two updates grows as the run goes on: 30 seconds after the start, then 1, 2 and 5 minutes, then 10 minutes from there on. `update_interval` sets the first gap, and the later ones are 2, 4, 10 and 20 times it, capped at 10 minutes unless `update_interval` is longer. A three minute playbook uses about five requests, and no run uses more than 12, so the free tier covers at least 20 runs a month. A card that has not changed for an hour is resent while the budget lasts, which keeps PushWard from ending the activity as abandoned after four quiet hours. `activity = apply` keeps check runs off the quota altogether. Notifications have their own quota.
+
+When the API answers 429 (quota used up, or too many requests), the run sends no more updates and prints one warning. At the end it deletes the activity instead of ending it, since the end would be refused too: that takes the card off the phone rather than leave it showing a running playbook for hours, and a delete does not count against the quota. The notification still goes out as `notify_on` says.
 
 Every run gets its own activity, which PushWard deletes an hour after it ends. If you run a playbook every few minutes, set `slug` so the runs share one activity.
 

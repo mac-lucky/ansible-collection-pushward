@@ -49,6 +49,8 @@ class FakeApi:
 
     def __init__(self, statuses=None):
         self.calls = []
+        self.times = []
+        self.clock = None
         self.statuses = statuses or {}
         self.key = None
 
@@ -58,6 +60,7 @@ class FakeApi:
 
     def send(self, method, path, body):
         self.calls.append((method, path, json.loads(json.dumps(body))))
+        self.times.append(self.clock() if self.clock else None)
         kind = self.kind(method, path, body)
         answer = self.statuses.get(kind, 200)
         if callable(answer):
@@ -74,6 +77,8 @@ class FakeApi:
             return 'notify'
         if method == 'POST':
             return 'create'
+        if method == 'DELETE':
+            return 'delete'
         return 'end' if body.get('state') == 'ended' else 'update'
 
     def of(self, kind):
@@ -186,6 +191,7 @@ def make_callback(monkeypatch, check=False, statuses=None, api=None, **options):
         'slug': None,
         'hide_hosts': False,
         'update_interval': 10,
+        'max_updates': 12,
         'timeout': 5,
     }
     settings.update(options)
@@ -202,6 +208,8 @@ def make_callback(monkeypatch, check=False, statuses=None, api=None, **options):
     cb.start_threads = False
     clock = FakeClock()
     cb.clock = clock
+    if isinstance(fake, FakeApi):
+        fake.clock = clock
     return cb, fake, display, clock
 
 
@@ -275,7 +283,7 @@ def test_update_follows_plays_and_task_progress(monkeypatch):
 
     cb.v2_playbook_on_play_start(verify)
     cb.v2_playbook_on_task_start(verify.tasks[0], False)
-    clock.advance(10)
+    clock.advance(20)  # the gap doubles after the first update
     pump(cb)
     content = api.of('update')[-1]['content']
     assert content['current_step'] == 2
@@ -416,7 +424,7 @@ def test_a_long_quiet_task_keeps_the_activity_alive(monkeypatch):
     clock.advance(60)
     pump(cb)
     assert api.kinds() == ['create', 'update', 'update']
-    assert api.of('update')[1] == api.of('update')[0]  # the same card, resent
+    assert api.of('update')[1] == {'content': api.of('update')[0]['content']}  # the same card, resent
     # Even two keepalives lost in a row leave the server's stale timer short of ending the run.
     assert 3 * pw.KEEPALIVE <= pw.STALE_TTL
 
@@ -622,6 +630,7 @@ def serve(statuses):
 
         do_POST = _answer
         do_PATCH = _answer
+        do_DELETE = _answer
 
     server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -666,9 +675,12 @@ def test_http_failures_never_raise_and_warn_once(monkeypatch, case):
             assert 'refused' in display.warnings[0]
         if case == '429':
             kinds = [FakeApi.kind(m, p, b) for m, p, b, _h in recorder.requests]
-            assert kinds == ['create', 'update', 'notify', 'end']  # no updates after the 429, end still once
+            assert kinds == ['create', 'update', 'notify', 'delete']  # no updates after the 429, then a delete
             assert 'HTTP 429' in display.warnings[0]
             assert recorder.requests[0][3]['Authorization'] == f'Bearer {KEY}'
+            method, path, _payload, headers = recorder.requests[-1]
+            assert method == 'DELETE' and path == recorder.requests[1][1]
+            assert headers['Authorization'] == f'Bearer {KEY}' and 'Content-Type' not in headers
     finally:
         if server is not None:
             server.shutdown()
@@ -1150,7 +1162,11 @@ def test_options_come_from_env(monkeypatch):
     assert cb.get_option('notify_on') == ['changed', 'failed']
     assert cb.get_option('activity') == 'apply'
     assert cb.get_option('api_url') == 'https://api.pushward.app'
-    assert cb.get_option('update_interval') == 10
+    assert cb.get_option('update_interval') == 30
+    assert cb.get_option('max_updates') == 12
+    monkeypatch.setenv('PUSHWARD_MAX_UPDATES', '20')
+    cb.set_options()
+    assert cb.get_option('max_updates') == 20
 
 
 @pytest.mark.parametrize('env, value', [
@@ -1174,3 +1190,118 @@ def test_invalid_option_value_does_not_raise(monkeypatch, env, value):
     assert len(display.warnings) == 1
     assert 'settings are invalid' in display.warnings[0]
     assert KEY not in display.text()
+
+
+# the update budget and spacing
+
+
+def busy_run(cb, clock, tasks=300, step=1):
+    """A play whose card changes every step seconds, pumped as it goes."""
+    play = FakePlay('Busy', tasks=[FakeTask(f'task {i}') for i in range(tasks)])
+    cb.v2_playbook_on_start(FakePlaybook('busy.yml', [play]))
+    cb.v2_playbook_on_play_start(play)
+    for task in play.tasks:
+        cb.v2_playbook_on_task_start(task, False)
+        pump(cb)
+        clock.advance(step)
+    return play
+
+
+def activity_calls(api):
+    return [kind for kind in api.kinds() if kind != 'notify']
+
+
+def test_a_run_never_sends_more_than_max_updates(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch, update_interval=5, notify_on=['always'])
+    busy_run(cb, clock, tasks=400, step=30)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 400}))
+    calls = activity_calls(api)
+    assert len(calls) == 12
+    assert calls[0] == 'create' and calls[-1] == 'end'  # one is always kept for the end
+    assert api.kinds().count('notify') == 1
+
+
+@pytest.mark.parametrize('budget', [1, 3])
+def test_the_smallest_budget_still_starts_and_ends_the_card(monkeypatch, budget):
+    cb, api, _display, clock = make_callback(monkeypatch, max_updates=budget)
+    busy_run(cb, clock, tasks=50, step=60)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 50}))
+    assert api.kinds() == ['create', 'update', 'end']
+
+
+@pytest.mark.parametrize('interval, gaps', [
+    (30, [30, 60, 120, 300, 600, 600]),
+    (5, [5, 10, 20, 50, 100, 100]),
+    (60, [60, 120, 240, 600, 600, 600]),
+    (900, [900, 900, 900]),
+])
+def test_the_gap_between_updates_grows(monkeypatch, interval, gaps):
+    cb, api, _display, clock = make_callback(monkeypatch, update_interval=interval, max_updates=100)
+    busy_run(cb, clock, tasks=sum(gaps) + 5)
+    times = [t for t, kind in zip(api.times, api.kinds()) if kind == 'update']
+    assert [round(b - a) for a, b in zip(times, times[1:])][:len(gaps)] == gaps
+
+
+def test_update_interval_and_max_updates_are_clamped(monkeypatch):
+    cb, _api, _display, _clock = make_callback(monkeypatch, update_interval=99999, max_updates=0)
+    cb.v2_playbook_on_start(FakePlaybook('a.yml', [FakePlay('A')]))
+    assert cb._settings['interval'] == pw.MAX_INTERVAL == pw.KEEPALIVE
+    assert cb._settings['max_updates'] == pw.MIN_UPDATES
+    cb, _api, _display, _clock = make_callback(monkeypatch, update_interval='soon', max_updates='many')
+    cb.v2_playbook_on_start(FakePlaybook('a.yml', [FakePlay('A')]))
+    assert cb._settings['interval'] == pw.DEFAULT_INTERVAL and cb._settings['max_updates'] == pw.DEFAULT_MAX_UPDATES
+
+
+def test_only_the_start_says_ongoing(monkeypatch):
+    # An ongoing on an activity the user swiped away (preempted on the server) starts it again.
+    cb, api, _display, clock = make_callback(monkeypatch)
+    busy_run(cb, clock, tasks=60)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 60}))
+    updates = api.of('update')
+    assert len(updates) >= 3
+    assert updates[0]['state'] == 'ongoing'
+    assert all('state' not in body for body in updates[1:])
+    assert api.of('end')[0]['state'] == 'ended'
+
+
+def test_a_swiped_away_card_is_left_alone_but_still_ended(monkeypatch):
+    answers = iter([200, (422, 'invalid activity state: "preempted", must be ongoing or ended')])
+    cb, api, display, clock = make_callback(monkeypatch, statuses={'update': lambda: next(answers, 200)})
+    busy_run(cb, clock, tasks=120)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 120}))
+    assert api.kinds() == ['create', 'update', 'update', 'end']
+    assert display.warnings == []
+
+
+# a 429 and the end
+
+
+def test_after_a_429_the_end_goes_out_as_a_delete(monkeypatch):
+    cb, api, display, clock = make_callback(monkeypatch, statuses={'update': 429})
+    busy_run(cb, clock, tasks=60)
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 60}))
+    assert api.kinds() == ['create', 'update', 'delete']
+    assert api.calls[-1][1] == api.calls[1][1]
+    assert len(display.warnings) == 1 and 'HTTP 429' in display.warnings[0]
+
+
+def test_an_end_refused_with_429_is_followed_by_a_delete(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch, statuses={'end': 429})
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    pump(cb)
+    cb.v2_playbook_on_stats(FakeStats(web1={'failures': 1}))
+    assert api.kinds() == ['create', 'update', 'notify', 'end', 'delete']
+    assert len(display.warnings) == 1 and 'removing it instead' in display.warnings[0]
+
+
+def test_a_failed_delete_warns(monkeypatch):
+    cb, api, display, _clock = make_callback(monkeypatch, statuses={'update': 429, 'delete': 503})
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    run_ok(cb, deploy, ['web1'])
+    cb.v2_playbook_on_stats(FakeStats(web1={'ok': 4}))
+    assert api.kinds() == ['create', 'update', 'delete']
+    assert len(display.warnings) == 1
+    assert any('could not end the Live Activity' in args[0] for name, args, _kw in display.calls if name == 'vvv')

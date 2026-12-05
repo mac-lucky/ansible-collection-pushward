@@ -49,6 +49,7 @@ class FakeApi:
 
             do_POST = _answer
             do_PATCH = _answer
+            do_DELETE = _answer
 
         self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
         self.url = f'http://127.0.0.1:{self.server.server_address[1]}'
@@ -140,10 +141,13 @@ def check_lifecycle(requests, output):
     check(len(acts) >= 3, f'expected create, updates and end, got {[(r["method"], r["path"]) for r in acts]}', output)
     create, updates, end = acts[0], acts[1:-1], acts[-1]
     check(create['method'] == 'POST' and create['path'] == '/activities', 'the first request creates the activity', output)
+    check(len(acts) <= 12, f'at most max_updates (12) activity requests, got {len(acts)}', output)
     slug = create['body']['slug']
-    for update in updates:
+    for index, update in enumerate(updates):
         check(update['method'] == 'PATCH' and update['path'] == f'/activities/{slug}', 'updates patch the same slug', output)
-        check(update['body']['state'] == 'ongoing', 'updates keep the activity ongoing', output)
+        # Only the start says ongoing: on a card the user swiped away that would start it again.
+        expected = 'ongoing' if index == 0 else None
+        check(update['body'].get('state') == expected, f"update {index} state {update['body'].get('state')}", output)
         check(update['headers']['content-type'] == 'application/merge-patch+json', 'updates are merge patches', output)
     check(end['method'] == 'PATCH' and end['body']['state'] == 'ended', 'the last activity request ends it', output)
     for request in requests:
@@ -176,12 +180,14 @@ def main():
 
     # A failing run: red end naming the hosts, a failure notification, exit code untouched.
     # One host fails and one is unreachable, which ansible-core 2.19 and later report as 4.
+    # With max_updates=3 the card gets its create, its start and its end, nothing in between.
     baseline, baseline_output = runner.run('broken.yml', callback=False)
-    code, output = runner.run('broken.yml', extra_env=up)
+    code, output = runner.run('broken.yml', extra_env=dict(up, PUSHWARD_MAX_UPDATES='3'))
     requests = api.take()
     check(baseline in (2, 4), f'broken.yml fails without the callback, got {baseline}', baseline_output)
     check(code == baseline, f'the callback changed the exit code: {code} != {baseline}', output)
-    _create, _updates, end = check_lifecycle(requests, output)
+    _create, updates, end = check_lifecycle(requests, output)
+    check(len(updates) == 1, f'max_updates=3 leaves room for the start only, got {len(updates)} updates', output)
     content = end['body']['content']
     check(content['accent_color'] == 'red', f"red end, got {content['accent_color']}", output)
     check('broken' in content['subtitle'] and 'gone' in content['subtitle'], f"end names the hosts: {content['subtitle']}", output)
