@@ -1,0 +1,111 @@
+# maclucky.pushward
+
+An Ansible callback plugin that puts an `ansible-playbook` run on your phone as a [PushWard](https://pushward.app) Live Activity, and sends you a notification when hosts fail. You need a PushWard account and the PushWard app on your phone.
+
+Every play is a segment of the bar on the card, with the running task's name under it. Inside a play the segment fills as its tasks go by. When the run ends the card turns green, or red if a host failed or was unreachable, and shows the recap (`ok=17 changed=2 unreachable=0 failed=0`) and the hosts that failed.
+
+## Install
+
+```sh
+ansible-galaxy collection install maclucky.pushward
+```
+
+Until it is on Galaxy, install it from git:
+
+```sh
+ansible-galaxy collection install git+https://github.com/mac-lucky/ansible-collection-pushward.git
+```
+
+It needs ansible-core 2.13 or later and nothing besides Ansible itself.
+
+## Turn it on
+
+In `ansible.cfg`:
+
+```ini
+[defaults]
+callbacks_enabled = maclucky.pushward.pushward
+```
+
+Then give it an integration key and run your playbook as usual:
+
+```sh
+export PUSHWARD_API_TOKEN=hlk_...
+ansible-playbook site.yml
+```
+
+For a single run, `ANSIBLE_CALLBACKS_ENABLED=maclucky.pushward.pushward` does the same as the `ansible.cfg` line. The variable is the one the `pushward` CLI reads too.
+
+The PushWard app creates a key when you sign in, under Settings > Integration Key. That key can start Live Activities and send notifications, which is all this plugin needs: `manage` on activities, `send` on notifications. Without a key the plugin prints one warning and sends nothing.
+
+## Options
+
+Each option can be set with an environment variable, or in `ansible.cfg` under `[callback_pushward]` with the option name as the key.
+
+| Option | Environment variable | Default | |
+|---|---|---|---|
+| `api_key` | `PUSHWARD_API_TOKEN` | | integration key (`hlk_...`) |
+| `api_url` | `PUSHWARD_API_URL` | `https://api.pushward.app` | |
+| `activity` | `PUSHWARD_ANSIBLE_ACTIVITY` | `always` | `always`, `apply` (none in `--check` runs) or `never` |
+| `notify_on` | `PUSHWARD_ANSIBLE_NOTIFY_ON` | `failed` | comma-separated: `failed`, `changed`, `always`, `never` |
+| `name` | `PUSHWARD_ANSIBLE_NAME` | playbook file name | shown on the card and in the notification |
+| `slug` | `PUSHWARD_ANSIBLE_SLUG` | new for every run | set it to reuse one activity across runs |
+| `hide_hosts` | `PUSHWARD_ANSIBLE_HIDE_HOSTS` | `false` | counts only, no host names |
+| `update_interval` | `PUSHWARD_ANSIBLE_UPDATE_INTERVAL` | `10` | seconds between card updates, at least 5 |
+| `timeout` | `PUSHWARD_ANSIBLE_TIMEOUT` | `5` | seconds per request |
+
+`ansible-doc -t callback maclucky.pushward.pushward` has the long version.
+
+`notify_on=failed` sends "site failed on 2 hosts" with the failed and unreachable hosts in the body. `changed` sends "site changed 3 hosts", or "site: 3 hosts would change" in check mode. `always` sends one after every run, "site finished" when nothing else applies.
+
+## What leaves the machine
+
+Play names, task names, host names and counts, and nothing else. Task results, variables, module arguments and diffs stay on the controller. A task with `no_log` shows up as "Hidden task", name included.
+
+With `hide_hosts` on, host names stay local too: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`.
+
+The key goes to `api_url` in the `Authorization` header and nowhere else. It is never printed, not even with `-vvvv`. Requests honour `HTTPS_PROXY` and `NO_PROXY`. Redirects are refused, so the key cannot follow one to another host.
+
+## Scheduled drift checks
+
+A nightly `--check` run that should only speak up when something drifted:
+
+```ini
+[callback_pushward]
+activity = apply
+notify_on = changed,failed
+```
+
+The `--check` run then sends no Live Activity, and a notification such as "site: 3 hosts would change" listing those hosts, or "site failed on 1 host" when a host could not be checked. The same settings on the apply run show the card and tell you what changed.
+
+## Quota
+
+Live Activity updates count against your PushWard account's monthly quota, and a daily run can use up a small plan. An update goes out at most once per `update_interval`, and only when the card would show something new. So a ten minute playbook with the defaults costs at most about 60 updates, plus the start and the end. A higher `update_interval`, or `activity = apply` for check runs, keeps that down. Notifications have their own quota.
+
+When the API answers 429 (quota used up, or too many requests), the run sends no more updates and prints one warning. It still tries to end the card once.
+
+Every run gets its own activity, which PushWard deletes an hour after it ends. If you run a playbook every few minutes, set `slug` so the runs share one activity.
+
+## When the API is down
+
+A failed request, a refused key or a timeout costs you one warning line. The playbook carries on, and its result and exit code are its own. Requests are sent from a background thread, so the playbook never waits on the network while it runs. At the end the plugin waits at most `timeout` + 2 seconds for the last update and the notification. Ctrl-C ends the card as "Interrupted".
+
+## Limits
+
+A play that pulls in tasks with `include_tasks` or `include_role` has no bar inside its segment, and neither has a run with `--tags`, `--skip-tags` or `--start-at-task`: nobody knows how many tasks will run until they do. The segment still moves on to the next play.
+
+The card has room for 64 plays. A playbook with more gets its plays grouped onto 64 segments without labels, which only show for up to 6 plays anyway.
+
+## Development
+
+```sh
+scripts/test.sh sanity
+scripts/test.sh units
+scripts/test.sh integration
+```
+
+The script copies the checkout into a temporary `ansible_collections/maclucky/pushward` tree and runs `ansible-test` from `uvx`, with `--venv`, so it needs [uv](https://docs.astral.sh/uv/) and nothing else. `ANSIBLE_CORE='ansible-core==2.15.*' ANSIBLE_TEST_PYTHON=3.11 scripts/test.sh units` runs against another ansible-core. The integration test runs real playbooks against localhost and a fake API.
+
+## License
+
+MIT
