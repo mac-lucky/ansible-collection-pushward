@@ -1,0 +1,45 @@
+---
+- name: Recover
+  hosts: bad
+  gather_facts: false
+  tasks:
+    - name: Restart the app
+      when: inventory_hostname != 'gone'
+      block:
+        - name: Restart
+          ansible.builtin.fail:
+            msg: "{{ marker }}"
+          when: inventory_hostname == 'broken'
+      rescue:
+        - name: Roll back
+          ansible.builtin.debug:
+            msg: rolled back
+
+    - name: Upgrade the app
+      when: inventory_hostname != 'gone'
+      block:
+        - name: Upgrade steps
+          block:
+            - name: Include the upgrade
+              ansible.builtin.include_tasks: tasks/upgrade.yml
+      rescue:
+        - name: Undo the upgrade
+          ansible.builtin.debug:
+            msg: undone
+
+    - name: Probe a host that may be down
+      ansible.builtin.ping:
+      ignore_unreachable: true
+      when: inventory_hostname == 'gone'
+
+    - name: Wait long enough for a periodic update
+      ansible.builtin.pause:
+        seconds: 6
+
+- name: Report
+  hosts: "{{ next_group }}"
+  gather_facts: false
+  tasks:
+    - name: Report back
+      ansible.builtin.debug:
+        msg: reported

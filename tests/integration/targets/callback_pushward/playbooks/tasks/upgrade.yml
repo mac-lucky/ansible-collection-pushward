@@ -1,0 +1,5 @@
+---
+- name: Upgrade
+  ansible.builtin.fail:
+    msg: "{{ marker }}"
+  when: inventory_hostname == 'broken'

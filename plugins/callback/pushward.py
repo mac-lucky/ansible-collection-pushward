@@ -192,6 +192,17 @@ HIDDEN_TASK = 'Hidden task'
 HOST_PLACEHOLDER = '[host]'
 COUNTERS = ('ok', 'changed', 'failures', 'dark', 'skipped', 'rescued', 'ignored')
 SLUG_RE = re.compile(r'^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$')
+MAX_PARENTS = 256       # a parent chain longer than this is not a real playbook
+
+
+def _core_series(version):
+    match = re.match(r'(\d+)\.(\d+)', str(version))
+    return (int(match.group(1)), int(match.group(2))) if match else (99, 0)
+
+
+# ansible-core 2.13 counts a host that a task with ignore_unreachable could not reach as
+# unreachable in the recap; 2.14 and later count it as ok and ignored.
+IGNORED_UNREACHABLE_COUNTS = _core_series(ANSIBLE_CORE_VERSION) < (2, 14)
 
 
 def _one_line(value, limit):
@@ -268,6 +279,57 @@ def _host_name(result):
         return str(host.get_name())
     except Exception:  # pylint: disable=broad-except
         return str(host)
+
+
+def _result_task(result):
+    task = getattr(result, 'task', None)
+    if task is None:
+        task = getattr(result, '_task', None)
+    return task
+
+
+def _rescue_runs(block):
+    """Whether the block's rescue section keeps any task once --tags and --skip-tags had their say."""
+    if not block.rescue:
+        return False
+    try:
+        return bool(block.filter_tagged_tasks({}).rescue)
+    except Exception:  # pylint: disable=broad-except
+        return True
+
+
+def _caught_by_rescue(task):
+    """Whether ansible-core counts a failure of this task as rescued instead of failed.
+
+    It does when the task sits, at any depth, in the block section of a block whose rescue
+    section runs (the play iterator's is_any_block_rescuing). Tasks from include_tasks,
+    import_tasks and roles hang below their include task, so the walk goes through it. An include
+    task that fails is left as failed, as the strategy counts one whose file does not load, and so
+    is a handler.
+    """
+    try:
+        from ansible.playbook.block import Block
+        from ansible.playbook.handler import Handler
+        from ansible.playbook.task_include import TaskInclude
+
+        if task is None or isinstance(task, (Handler, TaskInclude)):
+            return False
+        # Copies keep the _uuid, so it tells where a node sits in its parent's lists.
+        below = {getattr(task, '_uuid', None)}
+        node = getattr(task, '_parent', None)
+        for _depth in range(MAX_PARENTS):
+            if node is None:
+                break
+            if isinstance(node, Block):
+                in_block = any(getattr(child, '_uuid', None) in below for child in node.block or ())
+                if in_block and _rescue_runs(node):
+                    return True
+                below = set()
+            below.add(getattr(node, '_uuid', None))
+            node = getattr(node, '_parent', None)
+        return False
+    except Exception:  # pylint: disable=broad-except
+        return False
 
 
 def _inventory_hosts(play):
@@ -1217,15 +1279,21 @@ class CallbackModule(CallbackBase):
         if self._run is not None:
             self._run.host_result(_host_name(result))
 
+    # ansible-core calls these for a failure that ignore_errors or a rescue section catches and for
+    # an unreachable host under ignore_unreachable too. The recap does not count those as failed
+    # or unreachable, so neither does the card.
+
     @_guarded
     def v2_runner_on_failed(self, result, ignore_errors=False):
         if self._run is not None:
-            self._run.host_result(_host_name(result), failed=not ignore_errors)
+            failed = not ignore_errors and not _caught_by_rescue(_result_task(result))
+            self._run.host_result(_host_name(result), failed=failed)
 
     @_guarded
     def v2_runner_on_unreachable(self, result):
         if self._run is not None:
-            self._run.host_result(_host_name(result), unreachable=True)
+            ignored = bool(getattr(_result_task(result), 'ignore_unreachable', False))
+            self._run.host_result(_host_name(result), unreachable=IGNORED_UNREACHABLE_COUNTS or not ignored)
 
     @_guarded
     def v2_playbook_on_stats(self, stats):

@@ -2,7 +2,7 @@
 
 An Ansible callback plugin that puts an `ansible-playbook` run on your phone as a [PushWard](https://pushward.app) Live Activity, and sends you a notification when hosts fail. You need a PushWard account and the PushWard app on your phone.
 
-Every play is a segment of the bar on the card, with the running task's name under it. Inside a play the segment fills as its tasks go by. When the run ends the card turns green, or red if a host failed or was unreachable, and shows the recap (`ok=17 changed=2 unreachable=0 failed=0`) and the hosts that failed.
+Every play is a segment of the bar on the card, with the running task's name under it. Inside a play the segment fills as its tasks go by. When the run ends the card turns green, or red if a host failed or was unreachable, and shows the recap (`ok=17 changed=2 unreachable=0 failed=0`) and the hosts that failed. A failure that a block's `rescue` section catches, or that `ignore_errors` or `ignore_unreachable` lets through, does not count as failed, on the card or in the notification, just as in the recap.
 
 ## Install
 

@@ -95,9 +95,10 @@ class FakeClock:
 
 
 class FakeTask:
-    def __init__(self, name, no_log=False):
+    def __init__(self, name, no_log=False, ignore_unreachable=False):
         self.name = name
         self.no_log = no_log
+        self.ignore_unreachable = ignore_unreachable
         self.action = 'debug'
         self._uuid = f'task-{next(_ids)}'
 
@@ -149,8 +150,10 @@ class FakeHost:
 
 
 class FakeResult:
-    def __init__(self, host):
+    def __init__(self, host, task=None):
         self.host = FakeHost(host)
+        if task is not None:
+            self.task = task
 
 
 class FakeStats:
@@ -837,20 +840,56 @@ def test_long_names_are_cut_to_fit():
     assert len(card['state']) == pw.STATE_MAX and '\n' not in card['state']
 
 
-def test_task_count_from_a_real_play(monkeypatch):
-    from ansible.inventory.manager import InventoryManager
-    from ansible.parsing.dataloader import DataLoader
-    from ansible.playbook.play import Play
-    from ansible.vars.manager import VariableManager
+class RealPlays:
+    """Loads real ansible-core plays from task lists, with files for imports under basedir."""
 
-    loader = DataLoader()
-    inventory = InventoryManager(loader=loader, sources='localhost,')
-    manager = VariableManager(loader=loader, inventory=inventory)
+    def __init__(self, basedir=None):
+        from ansible.inventory.manager import InventoryManager
+        from ansible.parsing.dataloader import DataLoader
+        from ansible.vars.manager import VariableManager
 
-    def load(tasks, gather=False):
+        self.loader = DataLoader()
+        if basedir:
+            self.loader.set_basedir(str(basedir))
+        inventory = InventoryManager(loader=self.loader, sources='localhost,')
+        self.manager = VariableManager(loader=self.loader, inventory=inventory)
+
+    def load(self, tasks, gather=False):
+        from ansible.playbook.play import Play
+
         data = {'hosts': 'localhost', 'gather_facts': gather, 'tasks': tasks}
-        return Play.load(data, variable_manager=manager, loader=loader)
+        return Play.load(data, variable_manager=self.manager, loader=self.loader)
 
+    def include(self, play, include_task, tasks):
+        """Blocks of an include_tasks file, parented the way the strategy does it."""
+        from ansible.playbook.helpers import load_list_of_blocks
+
+        ti_copy = include_task.copy(exclude_parent=True)
+        ti_copy._parent = include_task._parent
+        return load_list_of_blocks(tasks, play=play, parent_block=ti_copy.build_parent_block(),
+                                   loader=self.loader, variable_manager=self.manager)
+
+
+def tasks_by_name(blocks):
+    from ansible.playbook.block import Block
+
+    found = {}
+
+    def walk(items):
+        for item in items or ():
+            if isinstance(item, Block):
+                walk(item.block)
+                walk(item.rescue)
+                walk(item.always)
+            elif item.name:
+                found[item.name] = item
+
+    walk(blocks)
+    return found
+
+
+def test_task_count_from_a_real_play(monkeypatch):
+    load = RealPlays().load
     debug = {'debug': {'msg': 'hi'}}
     block = {'block': [debug, debug], 'rescue': [debug], 'always': [debug]}
     assert pw._count_tasks(load([debug, block])) == 4
@@ -859,6 +898,108 @@ def test_task_count_from_a_real_play(monkeypatch):
     assert pw._inventory_hosts(load([debug])) == ['localhost']
     monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False, tags=['web']))
     assert pw._count_tasks(load([debug])) is None
+
+
+def debug(name, **extra):
+    return dict({'name': name, 'debug': {'msg': 'hi'}}, **extra)
+
+
+RESCUE_PLAY = [
+    {'block': [debug('restart')], 'rescue': [debug('roll back')], 'always': [debug('clean up')]},
+    {'block': [{'block': [debug('nested')], 'rescue': [debug('inner rescue')], 'always': [debug('inner always')]}],
+     'rescue': [debug('outer rescue')]},
+    {'block': [{'block': [debug('deep')], 'rescue': [debug('deep rescue')]}]},
+    {'block': [debug('unguarded')], 'always': [debug('only always')]},
+    debug('plain'),
+    {'block': [{'import_tasks': 'restart.yml'},
+               {'name': 'include', 'include_tasks': 'restart.yml'},
+               {'name': 'include applied', 'include_tasks': {'file': 'restart.yml', 'apply': {'become': False}}}],
+     'rescue': [debug('after include')]},
+    {'block': [debug('deploy', tags=['deploy'])], 'rescue': [debug('untagged rescue')]},
+    {'block': [debug('tagged block')], 'rescue': [debug('tagged rescue')], 'tags': ['deploy']},
+]
+
+
+def test_which_failures_a_rescue_section_catches(monkeypatch, tmp_path):
+    (tmp_path / 'restart.yml').write_text('- name: imported\n  debug:\n    msg: hi\n')
+    plays = RealPlays(tmp_path)
+    play = plays.load(RESCUE_PLAY)
+    tasks = tasks_by_name(play.compile())
+    caught = {name for name, task in tasks.items() if pw._caught_by_rescue(task)}
+    # ansible-core counts these as rescued: in a block section, at any depth, of a block with a
+    # rescue. A failed include counts as failed wherever it sits.
+    assert caught == {'restart', 'nested', 'inner rescue', 'inner always', 'deep', 'imported', 'deploy', 'tagged block'}
+
+    # include_tasks hangs its blocks below a copy of the include task, with or without apply.
+    for include in ('include', 'include applied'):
+        included = tasks_by_name(plays.include(play, tasks[include], [debug('included'), {'block': [debug('inside')]}]))
+        assert pw._caught_by_rescue(included['included']) and pw._caught_by_rescue(included['inside'])
+
+    # --tags deploy drops the untagged rescue section, so that failure is a failure again.
+    monkeypatch.setattr(context, 'CLIARGS', ImmutableDict(check=False, tags=['deploy']))
+    tagged = tasks_by_name(RealPlays(tmp_path).load(RESCUE_PLAY).compile())
+    assert not pw._caught_by_rescue(tagged['deploy'])
+    assert pw._caught_by_rescue(tagged['tagged block'])
+    assert not pw._caught_by_rescue(None) and not pw._caught_by_rescue(FakeTask('fake'))
+
+
+def test_a_caught_failure_and_an_ignored_unreachable_host_are_not_counted(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    tasks = tasks_by_name(RealPlays().load(RESCUE_PLAY[:1]).compile())
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_runner_on_failed(FakeResult('web1', tasks['restart']))
+    cb.v2_runner_on_ok(FakeResult('web1', tasks['roll back']))
+    cb.v2_runner_on_unreachable(FakeResult('db1', FakeTask('probe', ignore_unreachable=True)))
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['subtitle'] == '2 hosts'
+    cb._on_exit()
+    assert api.of('notify')[0]['body'] == 'Stopped in play 1 of 2: Deploy app'
+
+
+def test_a_failed_rescue_and_a_plain_unreachable_host_still_count(monkeypatch):
+    cb, api, _display, clock = make_callback(monkeypatch)
+    tasks = tasks_by_name(RealPlays().load(RESCUE_PLAY[:1]).compile())
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_runner_on_failed(FakeResult('web1', tasks['restart']))
+    cb.v2_runner_on_failed(FakeResult('web1', tasks['roll back']))
+    cb.v2_runner_on_unreachable(FakeResult('db1', FakeTask('probe')))
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['subtitle'] == '2 hosts, 1 failed, 1 unreachable'
+    cb._on_exit()
+    assert api.of('notify')[0]['body'].splitlines() == [
+        'Stopped in play 1 of 2: Deploy app',
+        'Failed before that: web1',
+        'Unreachable before that: db1',
+    ]
+
+
+def test_ansible_core_2_13_counts_an_ignored_unreachable_host(monkeypatch):
+    assert pw._core_series('2.13.13') == (2, 13) and pw._core_series('2.22.1') == (2, 22)
+    assert pw._core_series('unknown') == (99, 0)
+    monkeypatch.setattr(pw, 'IGNORED_UNREACHABLE_COUNTS', True)
+    cb, api, _display, clock = make_callback(monkeypatch)
+    book, deploy, _verify = two_play_book()
+    cb.v2_playbook_on_start(book)
+    cb.v2_playbook_on_play_start(deploy)
+    cb.v2_runner_on_unreachable(FakeResult('db1', FakeTask('probe', ignore_unreachable=True)))
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['subtitle'] == '1 host, 1 unreachable'
+
+
+def test_result_task_reads_old_and_new_results():
+    class OldResult:
+        _task = 'old'
+
+    assert pw._result_task(OldResult()) == 'old'
+    assert pw._result_task(FakeResult('web1', 'new')) == 'new'
+    assert pw._result_task(FakeResult('web1')) is None
 
 
 def test_stats_of_a_second_playbook_only_count_that_playbook():

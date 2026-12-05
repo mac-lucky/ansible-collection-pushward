@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -89,6 +90,9 @@ class Runner:
         self.playbook_bin = shutil.which('ansible-playbook')
         if not self.playbook_bin:
             raise SystemExit('ansible-playbook is not on PATH')
+        version = subprocess.run([self.playbook_bin, '--version'], capture_output=True, text=True, check=False).stdout
+        match = re.search(r'core (\d+)\.(\d+)', version)
+        self.core = (int(match.group(1)), int(match.group(2))) if match else (99, 0)
 
     def run(self, playbook, callback=True, extra_env=None, args=()):
         env = dict(os.environ)
@@ -201,6 +205,39 @@ def main():
     check(end['body']['content']['accent_color'] == 'red', 'red end with hide_hosts', output)
     notes = notifications(requests)
     check(len(notes) == 1 and notes[0]['body']['title'] == 'ansible failed on 2 hosts', f'hidden notification {notes}', output)
+
+    # broken fails twice (once inside an include_tasks) and both rescue sections catch it, and gone
+    # is unreachable for a task with ignore_unreachable. The recap counts neither as a failure, so
+    # the card never says so while the run goes, and neither does the notification of a run that
+    # stops. ansible-core 2.13 still counts the ignored host as unreachable, in the recap too.
+    old_core = runner.core < (2, 14)
+    pause = 'Wait long enough for a periodic update'
+    for stops in (False, True):
+        code, output = runner.run('rescued.yml', extra_env=up, args=() if stops else ('-e', 'next_group=good'))
+        requests = api.take()
+        check((code != 0) if stops else (code == 0), f'rescued.yml stops={stops} exited {code}', output)
+        _create, updates, end = check_lifecycle(requests, output)
+        running = [u['body']['content'] for u in updates]
+        paused = [c['subtitle'] for c in running if c['state'] == pause]
+        check(paused, f'an update went out after the rescues, got {[c["state"] for c in running]}', output)
+        for content in running:
+            check('failed' not in content['subtitle'], f"the card counted a rescued failure: {content['subtitle']}", output)
+            if not old_core:
+                check('unreachable' not in content['subtitle'], f"the card counted an ignored host: {content['subtitle']}", output)
+        if old_core:
+            check(all('unreachable' in subtitle for subtitle in paused), f'2.13 counts the ignored host: {paused}', output)
+        content = end['body']['content']
+        notes = notifications(requests)
+        if stops:
+            check(content['state'] == 'Interrupted', f"interrupted end, got {content['state']}", output)
+            check(len(notes) == 1, f'one notification for the stopped run, got {len(notes)}', output)
+            body = notes[0]['body']['body']
+            check(body.startswith('Stopped in play ') and 'Failed before that' not in body, f'body {body}', output)
+            check(('Unreachable before that: gone' in body) == old_core, f'body {body}', output)
+        else:
+            check('rescued=2' in content['state'] and 'failed=0' in content['state'], f"recap counts: {content['state']}", output)
+            check(content['accent_color'] == ('red' if old_core else 'green'), f"end colour {content['accent_color']}", output)
+            check(len(notes) == (1 if old_core else 0), f'notifications for a rescued run: {notes}', output)
 
     # A scheduled drift check: --check with activity=apply and notify_on=changed.
     drift_env = dict(up, PUSHWARD_ANSIBLE_ACTIVITY='apply', PUSHWARD_ANSIBLE_NOTIFY_ON='changed')
