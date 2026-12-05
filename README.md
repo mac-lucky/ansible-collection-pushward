@@ -65,7 +65,7 @@ A run that stops before its recap, on Ctrl-C or an Ansible error such as an unde
 
 Play names, task names, host names and counts, and nothing else. Task results, variables, module arguments and diffs stay on the controller. A task with `no_log` shows up as "Hidden task", name included.
 
-With `hide_hosts` on, host names stay local too: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`. The same goes for the activity name and the slug, so `db01.yml` run against a host called `db01` shows up as "ansible", and a `slug` of `db01-nightly` is sent as `host-nightly`.
+With `hide_hosts` on, host names stay local: the card and the notification only count hosts, an unnamed play is called "Play 1" instead of its host pattern, and a host name inside a play or task name (say `Restart {{ inventory_hostname }}`) is replaced with `[host]`. That covers the first label of a dotted name too (`db01` for `db01.prod.example.com`, which is what `inventory_hostname_short` gives), and hosts that `add_host` or `refresh_inventory` bring in while the playbook runs. The same goes for the activity name and the slug, so `db01.yml` run against a host called `db01` shows up as "ansible", and a `slug` of `db01-nightly` is sent as `host-nightly`.
 
 The key goes to `api_url` in the `Authorization` header and nowhere else. It is never printed, not even with `-vvvv`. Requests honour `HTTPS_PROXY` and `NO_PROXY`. Redirects are refused, so the key cannot follow one to another host.
 

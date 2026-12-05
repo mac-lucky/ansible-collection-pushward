@@ -1,0 +1,17 @@
+---
+- name: Provision
+  hosts: fqdn
+  gather_facts: false
+  tasks:
+    - name: Pick a name for the new machine
+      ansible.builtin.set_fact:
+        vm_name: newvm01
+
+    - name: Register the new machine
+      ansible.builtin.add_host:
+        name: "{{ vm_name }}"
+        ansible_connection: local
+
+    - name: "Wait for {{ vm_name }} after {{ inventory_hostname_short }}"
+      ansible.builtin.pause:
+        seconds: 11

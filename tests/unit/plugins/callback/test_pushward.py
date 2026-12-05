@@ -100,11 +100,11 @@ class FakeClock:
 
 
 class FakeTask:
-    def __init__(self, name, no_log=False, ignore_unreachable=False):
+    def __init__(self, name, no_log=False, ignore_unreachable=False, action='debug'):
         self.name = name
         self.no_log = no_log
         self.ignore_unreachable = ignore_unreachable
-        self.action = 'debug'
+        self.action = action
         self._uuid = f'task-{next(_ids)}'
 
     def get_name(self):
@@ -155,10 +155,12 @@ class FakeHost:
 
 
 class FakeResult:
-    def __init__(self, host, task=None):
+    def __init__(self, host, task=None, result=None):
         self.host = FakeHost(host)
         if task is not None:
             self.task = task
+        if result is not None:
+            self.result = result
 
 
 class FakeStats:
@@ -1314,3 +1316,54 @@ def test_a_failed_delete_warns(monkeypatch):
     assert api.kinds() == ['create', 'update', 'delete']
     assert len(display.warnings) == 1
     assert any('could not end the Live Activity' in args[0] for name, args, _kw in display.calls if name == 'vvv')
+
+
+# hide_hosts and names that turn up later
+
+
+def test_scrubber_takes_the_short_name_of_dotted_hosts():
+    scrub = pw._Scrubber()
+    scrub.add(['db01.prod.example.com', 'web01.example.com', '10.1.2.3', '2001:db8::1', '123.example.com'])
+    assert scrub('Restart db01') == 'Restart [host]'
+    assert scrub('Drain web01 from the LB') == 'Drain [host] from the LB'
+    assert scrub('Restart db01.prod.example.com') == 'Restart [host]'
+    # An IP address or a numeric first label brings no short name along.
+    assert scrub('Open port 10 for 123 users') == 'Open port 10 for 123 users'
+    assert scrub('Ping 10.1.2.3') == 'Ping [host]'
+
+
+def test_hide_hosts_covers_hosts_added_during_the_run(monkeypatch):
+    cb, api, display, clock = make_callback(monkeypatch, hide_hosts=True)
+    play = FakePlay('Provision', tasks=[FakeTask('a'), FakeTask('b')], inventory=['db01.prod.example.com'])
+    cb.v2_playbook_on_start(FakePlaybook('provision.yml', [play]))
+    cb.v2_playbook_on_play_start(play)
+    pump(cb)
+    # add_host puts a new host in the inventory before the next task's name is templated.
+    play.get_variable_manager()._inventory.hosts['newvm01'] = object()
+    cb.v2_playbook_on_task_start(FakeTask('Wait for newvm01 after db01'), False)
+    clock.advance(10)
+    pump(cb)
+    assert api.of('update')[-1]['content']['state'] == 'Wait for [host] after [host]'
+    # An add_host result names its host even when the inventory count does not move.
+    added = {'add_host': {'host_name': 'vm02', 'groups': []}}
+    cb.v2_runner_on_ok(FakeResult('db01.prod.example.com', FakeTask('register', action='ansible.builtin.add_host'), added))
+    looped = {'results': [{'add_host': {'host_name': 'vm03'}}]}
+    cb.v2_runner_on_ok(FakeResult('db01.prod.example.com', FakeTask('register', action='add_host'), looped))
+    cb.v2_playbook_on_task_start(FakeTask('Boot vm02 and vm03'), False)
+    clock.advance(20)
+    pump(cb)
+    assert api.of('update')[-1]['content']['state'] == 'Boot [host] and [host]'
+    sent = json.dumps(api.calls).lower()
+    for name in ('newvm01', 'db01', 'vm02', 'vm03'):
+        assert name not in sent
+    assert display.warnings == []
+
+
+def test_added_hosts_reads_only_add_host_results():
+    assert pw._added_hosts(FakeResult('a', FakeTask('x'), {'add_host': {'host_name': 'b'}})) == []
+
+    class OldResult:
+        task = FakeTask('r', action='add_host')
+        _result = {'add_host': {'host_name': 'old01'}}
+
+    assert pw._added_hosts(OldResult()) == ['old01']

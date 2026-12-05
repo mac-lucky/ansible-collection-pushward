@@ -80,6 +80,8 @@ def write_inventory(directory):
             f'broken ansible_connection=local ansible_python_interpreter={python}\n'
             'gone ansible_connection=ssh ansible_host=127.0.0.1 ansible_port=1 '
             "ansible_ssh_common_args='-o ConnectTimeout=5 -o BatchMode=yes'\n"
+            '[fqdn]\n'
+            f'db01.prod.example.com ansible_connection=local ansible_python_interpreter={python}\n'
         )
     return path
 
@@ -211,6 +213,18 @@ def main():
     check(end['body']['content']['accent_color'] == 'red', 'red end with hide_hosts', output)
     notes = notifications(requests)
     check(len(notes) == 1 and notes[0]['body']['title'] == 'ansible failed on 2 hosts', f'hidden notification {notes}', output)
+
+    # Host names that turn up during the run stay local too: a host add_host brings in and the
+    # short name of a dotted inventory name, both inside a templated task name.
+    code, output = runner.run('provision.yml', extra_env=dict(up, PUSHWARD_ANSIBLE_HIDE_HOSTS='true'))
+    requests = api.take()
+    check(code == 0, f'provision.yml should pass, exit {code}', output)
+    _create, updates, _end = check_lifecycle(requests, output)
+    states = [u['body']['content']['state'] for u in updates]
+    check('Wait for [host] after [host]' in states, f'the templated task name went out scrubbed: {states}', output)
+    for request in requests:
+        for host in ('newvm01', 'db01', 'example.com'):
+            check(host not in request['raw'].lower(), f'host {host} left the machine: {request["raw"]}', output)
 
     # broken fails twice (once inside an include_tasks) and both rescue sections catch it, and gone
     # is unreachable for a task with ignore_unreachable. The recap counts neither as a failure, so

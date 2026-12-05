@@ -107,7 +107,9 @@ options:
     description:
       - Keep host names on this machine. The card and the notification then show counts only.
       - A known host name inside the activity name, the slug, or a play or task name is replaced too,
-        by C([host]) in text and C(host) in the slug. That includes a playbook named after a host.
+        by C([host]) in text and C(host) in the slug. That includes a playbook named after a host, the
+        first label of a dotted host name (what C(inventory_hostname_short) gives), and hosts that
+        C(add_host) or C(refresh_inventory) bring in during the run.
     type: bool
     default: false
     env:
@@ -168,6 +170,7 @@ seealso:
 
 import atexit
 import functools
+import ipaddress
 import json
 import math
 import os
@@ -179,6 +182,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Mapping
 
 from ansible import constants as C
 from ansible import context
@@ -357,12 +361,40 @@ def _caught_by_rescue(task):
         return False
 
 
-def _inventory_hosts(play):
+def _inventory_of(play):
     try:
         inventory = play.get_variable_manager()._inventory  # pylint: disable=protected-access
-        return [str(name) for name in inventory.hosts]
+        len(inventory.hosts)
+        return inventory
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _inventory_hosts(play):
+    inventory = _inventory_of(play)
+    try:
+        return [str(name) for name in inventory.hosts] if inventory is not None else []
     except Exception:  # pylint: disable=broad-except
         return []
+
+
+def _added_hosts(result):
+    """The hosts an add_host result puts in the inventory, looped or not."""
+    action = str(getattr(_result_task(result), 'action', '') or '')
+    if action.rsplit('.', 1)[-1] != 'add_host':
+        return []
+    data = getattr(result, 'result', None)  # ansible-core 2.19 and later
+    if not isinstance(data, Mapping):
+        data = getattr(result, '_result', None)
+    if not isinstance(data, Mapping):
+        return []
+    items = [data] + [item for item in data.get('results') or () if isinstance(item, Mapping)]
+    names = []
+    for item in items:
+        info = item.get('add_host')
+        if isinstance(info, Mapping) and info.get('host_name'):
+            names.append(str(info['host_name']))
+    return names
 
 
 def _tag_filtering():
@@ -425,14 +457,27 @@ class _Scrubber:
 
     A name matches wherever no letter or digit touches it, so web01 goes in web01.example.com,
     web01-upgrade and Web01 alike, but not in web012. Replacing too much beats sending a host name.
+    A dotted name brings its first label along (db01 for db01.example.com, what
+    inventory_hostname_short gives), unless the name is an IP address or that label is a number.
     """
 
     def __init__(self):
         self._names = set()
         self._regex = None
 
+    @staticmethod
+    def _variants(name):
+        yield name
+        first = name.split('.', 1)[0]
+        if first == name or not first or first.isdigit():
+            return
+        try:
+            ipaddress.ip_address(name)
+        except ValueError:
+            yield first
+
     def add(self, names):
-        new = {str(n) for n in names if n} - self._names
+        new = {v for n in names if n for v in self._variants(str(n))} - self._names
         if new:
             self._names |= new
             self._regex = None
@@ -559,6 +604,12 @@ class _Run:
                 self._started.add(key)
             self._task = f'Handler: {name}' if handler else name
             self.version += 1
+
+    def add_hosts(self, names):
+        if self._scrub is None:
+            return
+        with self._lock:
+            self._scrub.add(names)
 
     def host_result(self, host, failed=False, unreachable=False):
         if not host:
@@ -1118,6 +1169,8 @@ class CallbackModule(CallbackBase):
         self._settings = None
         self._stats_before = None
         self._exit_hook = False
+        self._inventory = None
+        self._inventory_size = 0
         self._notify_on = set()
         self._check_mode = False
         self._name = 'ansible'
@@ -1221,6 +1274,7 @@ class CallbackModule(CallbackBase):
     def _close_run(self, end_card, notification):
         sender, self._sender = self._sender, None
         self._run = None
+        self._inventory = None
         if sender is None:
             return
         sender.finish(end_card, notification)
@@ -1243,6 +1297,19 @@ class CallbackModule(CallbackBase):
         try:
             if self._sender is not None and self._run is not None and not self._broken:
                 self._close_stopped_run()
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+    def _refresh_hosts(self):
+        """Hosts that add_host or refresh_inventory brought in are host names from the next task on."""
+        inventory = self._inventory
+        if inventory is None or self._run is None:
+            return
+        try:
+            hosts = inventory.hosts
+            if len(hosts) != self._inventory_size:
+                self._inventory_size = len(hosts)
+                self._run.add_hosts([str(name) for name in hosts])
         except Exception:  # pylint: disable=broad-except
             pass
 
@@ -1323,13 +1390,18 @@ class CallbackModule(CallbackBase):
         hide = self._settings['hide_hosts']
         key = getattr(play, '_uuid', None)
         label = _play_label(play, self._run.index_for(key), hide)
-        hosts = _inventory_hosts(play) if hide else ()
+        hosts = ()
+        if hide:
+            self._inventory = _inventory_of(play)
+            hosts = _inventory_hosts(play)
+            self._inventory_size = len(hosts)
         self._run.play_started(key, label, _count_tasks(play), hosts)
 
     def _task_start(self, task, handler):
         if self._run is None:
             return
         self._flush_messages()
+        self._refresh_hosts()
         if _is_hidden(task):
             name = HIDDEN_TASK
         else:
@@ -1352,6 +1424,8 @@ class CallbackModule(CallbackBase):
     def v2_runner_on_ok(self, result):
         if self._run is not None:
             self._run.host_result(_host_name(result))
+            if self._settings['hide_hosts']:
+                self._run.add_hosts(_added_hosts(result))
 
     @_guarded
     def v2_runner_on_skipped(self, result):
