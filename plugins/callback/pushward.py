@@ -17,9 +17,10 @@ description:
     and the hosts that failed.
   - At the end of the run it sends a PushWard notification when hosts failed, or on the other
     events O(notify_on) lists.
-  - Only play names, task names, host names and counts leave the machine. Task results, variables
-    and module arguments never do, a task with C(no_log) is sent as a placeholder, and
-    O(hide_hosts) keeps host names local too.
+  - Only play names, task names, host names and counts leave the machine. Task results and module
+    arguments never do. Names are sent as Ansible templates them, so a variable inside a play or task
+    name goes with it. A task with C(no_log) is sent as a placeholder, name included, and
+    O(hide_hosts) keeps host names local.
   - When the API cannot be reached or refuses a request, the callback prints one warning and the
     playbook carries on with its own result and exit code.
 requirements:
@@ -213,7 +214,9 @@ STATE_MAX = 120         # one line on the card; the server allows 256
 SUBTITLE_MAX = 120
 NAME_MAX = 200
 TITLE_MAX = 256
-HOST_LIST_MAX = 1000    # characters of host names in a notification body
+TITLE_BYTES = 512       # APNs caps the whole alert at 4096 bytes, so title and body are cut in bytes
+BODY_BYTES = 3000
+HOST_LIST_BYTES = 900   # one host list in a notification body; three of them and the recap fit BODY_BYTES
 ENDED_TTL = 3600        # the server deletes the ended activity an hour later
 STALE_TTL = 14400       # and ends one nobody updated for 4 hours (a killed run)
 KEEPALIVE = 3600        # a task running that long without a new card resends it, so STALE_TTL never hits a live run
@@ -257,15 +260,27 @@ def _plural(count, word):
     return f"{count} {word}{'' if count == 1 else 's'}"
 
 
-def _join_hosts(names, limit):
+def _utf8_len(text):
+    return len(text.encode('utf-8'))
+
+
+def _cut_bytes(text, limit):
+    """Text cut to at most limit UTF-8 bytes, never inside a character."""
+    data = text.encode('utf-8')
+    if len(data) <= limit:
+        return text
+    return data[:limit - 3].decode('utf-8', 'ignore').rstrip() + '...'
+
+
+def _join_hosts(names, limit, size=len):
     names = list(names)
     text = ', '.join(names)
-    if len(text) <= limit:
+    if size(text) <= limit:
         return text
     shown = []
     for name in names:
         more = f' and {len(names) - len(shown) - 1} more'
-        if len(', '.join(shown + [name])) + len(more) > limit:
+        if size(', '.join(shown + [name])) + size(more) > limit:
             break
         shown.append(name)
     if not shown:
@@ -800,12 +815,12 @@ def build_notification(name, thread, check_mode, notify_on, summary, hide_hosts)
             lines.append(', '.join(parts))
     else:
         if summary.failed:
-            lines.append('Failed: ' + _join_hosts(summary.failed, HOST_LIST_MAX))
+            lines.append('Failed: ' + _join_hosts(summary.failed, HOST_LIST_BYTES, _utf8_len))
         if summary.unreachable:
-            lines.append('Unreachable: ' + _join_hosts(summary.unreachable, HOST_LIST_MAX))
+            lines.append('Unreachable: ' + _join_hosts(summary.unreachable, HOST_LIST_BYTES, _utf8_len))
         if summary.changed:
             label = 'Would change: ' if check_mode else 'Changed: '
-            lines.append(label + _join_hosts(summary.changed, HOST_LIST_MAX))
+            lines.append(label + _join_hosts(summary.changed, HOST_LIST_BYTES, _utf8_len))
     lines.append(f"{summary.recap()} on {_plural(len(summary.hosts), 'host')}")
     return _notification(title, lines, thread, check_mode)
 
@@ -835,9 +850,9 @@ def build_stopped_notification(name, thread, check_mode, notify_on, progress, hi
             lines.append(', '.join(parts) + ' before that')
     else:
         if failed:
-            lines.append('Failed before that: ' + _join_hosts(failed, HOST_LIST_MAX))
+            lines.append('Failed before that: ' + _join_hosts(failed, HOST_LIST_BYTES, _utf8_len))
         if unreachable:
-            lines.append('Unreachable before that: ' + _join_hosts(unreachable, HOST_LIST_MAX))
+            lines.append('Unreachable before that: ' + _join_hosts(unreachable, HOST_LIST_BYTES, _utf8_len))
     return _notification(f'{name} did not finish', lines, thread, check_mode)
 
 
@@ -845,8 +860,8 @@ def _notification(title, lines, thread, check_mode):
     if check_mode:
         lines = lines + ['Check mode']
     return {
-        'title': title[:TITLE_MAX],
-        'body': '\n'.join(lines)[:4096],
+        'title': _cut_bytes(title[:TITLE_MAX], TITLE_BYTES),
+        'body': _cut_bytes('\n'.join(lines), BODY_BYTES),
         'source': 'ansible',
         'source_display_name': 'Ansible',
         'thread_id': thread[:128],

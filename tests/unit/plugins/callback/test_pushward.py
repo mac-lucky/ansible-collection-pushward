@@ -1484,3 +1484,18 @@ def test_plain_http_is_refused_except_on_localhost(monkeypatch, url, allowed):
     assert (display.warnings == []) == allowed
     if not allowed:
         assert 'https://' in display.warnings[0]
+
+
+def test_notification_fits_the_apns_payload_with_non_ascii_names():
+    db = '\u0441\u0435\u0440\u0432\u0435\u0440-\u0431\u0430\u0437\u0430-\u0434\u0430\u043d\u043d\u044b\u0445'
+    web = '\u0432\u0435\u0431-\u0443\u0437\u0435\u043b'
+    hosts = {f'{db}-{i:03}': {'failures': 1} for i in range(200)}
+    hosts.update({f'{web}-{i:03}': {'changed': 1} for i in range(200)})
+    name = '\u0420\u0430\u0437\u0432\u0451\u0440\u0442\u044b\u0432\u0430\u043d\u0438\u0435 \u2603 ' * 30
+    note = pw.build_notification(name, 'ansible-x', False, ['failed'], summary(**hosts), False)
+    assert len(note['body'].encode('utf-8')) <= pw.BODY_BYTES
+    assert len(note['title'].encode('utf-8')) <= pw.TITLE_BYTES
+    lines = note['body'].splitlines()
+    assert lines[0].startswith('Failed: ') and lines[0].endswith(' more')
+    assert lines[-1].startswith('ok=0 changed=200 unreachable=0 failed=200 on 400 hosts')
+    assert pw._cut_bytes('ab' + '\u00e9' * 10, 8) == 'ab\u00e9...'
